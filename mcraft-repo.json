@@ -8,13 +8,13 @@
     },
     {
       "name": "evs.continuity",
-      "version": "0.0.1.1",
+      "version": "0.3.0",
       "threeJsBackend": true,
-      "description": "Connected textures for glass, stained glass, panes, bookshelves and sandstone"
+      "description": "Real connected textures with neighbour checking: glass, stained glass, bookshelves, sandstone"
     },
     {
       "name": "evs.biome-blend",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "threeJsBackend": true,
       "description": "Biome Blend: smooth grass/foliage/water color transitions at biome borders (like vanilla Minecraft). Settings via mod Actions: toggleBlend, cycleRadius (0 / 3x3 / 5x5 / 7x7, default 5x5).",
       "actionsMain": {
