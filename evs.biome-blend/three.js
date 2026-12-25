@@ -1,917 +1,983 @@
-//@ts-check
-/**
- * evs.biome-blend — плавное смешивание цветов воды, травы, высокой травы,
- * папоротников, лиан и листвы на границах биомов (Biome Blend как в ванильном
- * Minecraft / Sodium).
- *
- * КАК РАБОТАЕТ (под текущий minecraft-web-client + minecraft-renderer 0.1.157+):
- *
- * 1. Геометрия секций в этом рендерере почти никогда не лежит в per-section мешах:
- *    она батчится в глобальные буферы chunkMeshManager.globalLegacyBuffer (opaque) и
- *    chunkMeshManager.globalLegacyBlendBuffer (вода/прозрачное). Per-section меш
- *    (sectionObjects[key].mesh) существует только как редкий fallback при переполнении
- *    глобального буфера. Мод обрабатывает ОБА пути.
- *
- * 2. Клиент вызывает у threeJsBackend-модов только:
- *      - callModsMethod('default', backend)          — при инициализации рендерера;
- *      - callModsMethod('worldReady', worldRenderer) — когда мир готов (graphicsBackendBase.ts);
- *      - module.deactivate()                         — при выключении мода (clientMods.ts).
- *    Поэтому мод также стартует прямо при import, если мир уже существует
- *    (установка мода после входа в мир), и сам периодически досматривает новые секции.
- *
- * 3. Месер печёт цвет вершины как tint(биом колонки блока) × AO/затенение; освещение
- *    (a_skyLight/a_blockLight) — отдельный атрибут. Поэтому корректный блендинг —
- *    умножить цвет каждой тинтованной грани на отношение усреднённого тинта соседних
- *    колонок (радиус как в ваниле: 3x3/5x5/7x7) к своему тинту. В однородном биоме
- *    отношение ровно 1 — мод не трогает ни один пиксель. Таблица тинтов — та же,
- *    что в месере (minecraft-data data/pc/1.16.2/tints.json, последний ключ побеждает).
- *
- * 4. Данные биомов/блоков читаются из bot.world (window.bot) — того же источника,
- *    из которого клиент кормит месер: getBiome/getBlock (prismarine-world, асинхронные,
- *    поэтому выборки батчатся). Имена биомов — из globalThis.loadedData.biomes.
- *
- * 5. Как отличить тинтованные грани: у нетинтованных вершин цвет серый
- *    (tint=[1,1,1] × затенение), у тинтованных — хроматичный. Дальше блок ячейки
- *    определяется через bot.world.getBlock по ячейке чуть «внутри» грани, и по имени
- *    блока выбирается категория тинта (grass/foliage/water; grass_block — только верх).
- *
- * НАСТРОЙКИ (читаются из window.options — то же хранилище, куда пишет
- * getModSettingsProxy в clientMods.ts; применяются на лету, без перезахода):
- *   window.options['mod-evs.biome-blend-enabled']     true | false (по умолчанию true)
- *   window.options['mod-evs.biome-blend-blendRadius'] '0' | '3x3' | '5x5' | '7x7' (по умолчанию '5x5')
- * В списке модов появляются кнопки Actions (actionsMain): cycleBlendRadius, toggleEnabled.
- *
- * Отключение мода / радиус '0' возвращает исходные цвета вершин (оригиналы хранятся).
- */
-
-// #region настройки и утилиты
+// evs.biome-blend — Biome Blend for the mcraft client (three.js backend mod)
+//
+// Smoothly blends biome-dependent colors (grass / tall grass / ferns / leaves /
+// vines / water) across biome borders, like the vanilla "Biome Blend" option.
+//
+// How it works:
+//  - the client's cube shader tints faces through a 256-entry palette texture,
+//    where each face carries the biome color of its own block (hard borders).
+//  - this mod patches the shared cube shader: tinted faces now sample two
+//    mod-maintained "pre-blended colormap" textures (grass + foliage) that
+//    store the biome-color average of the surrounding blocks for every column.
+//  - water (rendered as legacy vertex-colored geometry) is re-colored on the CPU
+//    with the same blended averages.
+//  - fixed tints (birch/spruce leaves, lily pad) and redstone are detected via
+//    a palette-category texture and are never blended.
+//
+// Settings (Mods page -> select the mod -> "Actions"):
+//  - toggleBlend    — enable/disable blending
+//  - cycleRadius    — 0 -> 3x3 -> 5x5 -> 7x5 -> 7x7 -> 0 (default 5x5)
+// The choice is persisted in localStorage.
 
 const MOD_NAME = 'evs.biome-blend'
-const LOG_PREFIX = '[evs.biome-blend]'
-const KEY_ENABLED = `mod-${MOD_NAME}-enabled`
-const KEY_RADIUS = `mod-${MOD_NAME}-blendRadius`
-const RADIUS_DEFAULT = 2 // '5x5'
-const SCAN_INTERVAL_MS = 500
-const MAX_CONCURRENT_SECTIONS = 16
-/** Защита от зависания одной секции (недогруженный чанк и т.п.). */
-const SECTION_TIMEOUT_MS = 8000
+const STORAGE_KEY = 'evs.biome-blend.state'
+const MAP_SIZE = 512 // 1 texel = 1 block column, region = 512x512 blocks around the player
 
-const readOption = (/** @type {string} */ key) => {
+// --- Biome tint colors (vanilla colormaps) ---
+// Source: PrismarineJS/minecraft-data data/pc/1.16.2/tints.json — the exact same data
+// the client renderer (minecraft-renderer TintPalette) is built from.
+const GRASS_TINTS = {
+  'badlands': 0x90814d,
+  'badlands_plateau': 0x90814d,
+  'eroded_badlands': 0x90814d,
+  'modified_badlands_plateau': 0x90814d,
+  'modified_wooded_badlands_plateau': 0x90814d,
+  'wooded_badlands_plateau': 0x90814d,
+  'desert': 0xbfb755,
+  'desert_hills': 0xbfb755,
+  'desert_lakes': 0xbfb755,
+  'savanna': 0xbfb755,
+  'savanna_plateau': 0xbfb755,
+  'shattered_savanna': 0xbfb755,
+  'shattered_savanna_plateau': 0xbfb755,
+  'nether_wastes': 0xbfb755,
+  'soul_sand_valley': 0xbfb755,
+  'crimson_forest': 0xbfb755,
+  'warped_forest': 0x7ea39e,
+  'bamboo_jungle': 0x59c93c,
+  'jungle': 0x59c93c,
+  'jungle_edge': 0x64c73f,
+  'jungle_hills': 0x59c93c,
+  'bamboo_jungle_hills': 0x59c93c,
+  'modified_jungle_edge': 0x64c73f,
+  'plains': 0x91bd59,
+  'sunflower_plains': 0x91bd59,
+  'mountains': 0x8ab689,
+  'gravelly_mountains': 0x8ab689,
+  'wooded_mountains': 0x8ab689,
+  'mountain_edge': 0x8ab689,
+  'taiga': 0x86b783,
+  'taiga_hills': 0x86b783,
+  'taiga_mountains': 0x86b783,
+  'swamp': 0x6a7039,
+  'swamp_hills': 0x6a7039,
+  'forest': 0x79c05a,
+  'flower_forest': 0x79c05a,
+  'birch_forest': 0x88bb67,
+  'birch_forest_hills': 0x88bb67,
+  'dark_forest': 0x507a32,
+  'dark_forest_hills': 0x507a32,
+  'wooded_badlands_plateau_2': 0x90814d,
+  'mushroom_fields': 0x55c93f,
+  'mushroom_field_shore': 0x55c93f,
+  'beach': 0x91bd59,
+  'jungle_edge_2': 0x64c73f,
+  'deep_ocean': 0x8eb971,
+  'ocean': 0x8eb971,
+  'warm_ocean': 0x8eb971,
+  'lukewarm_ocean': 0x8eb971,
+  'cold_ocean': 0x8eb971,
+  'frozen_ocean': 0x8eb971,
+  'river': 0x8eb971,
+  'frozen_river': 0x8eb971,
+  'stony_shore': 0x8ab689,
+  'snowy_beach': 0x83b593,
+  'snowy_tundra': 0x80b497,
+  'snowy_mountains': 0x80b497,
+  'ice_spikes': 0x80b497,
+  'snowy_taiga': 0x80b497,
+  'snowy_taiga_hills': 0x80b497,
+  'snowy_taiga_mountains': 0x80b497,
+  'stone_shore': 0x8ab689,
+  'tall_birch_forest': 0x88bb67,
+  'tall_birch_hills': 0x88bb67,
+  'giant_tree_taiga': 0x86b783,
+  'giant_spruce_taiga': 0x86b783,
+  'giant_tree_taiga_hills': 0x86b783,
+  'giant_spruce_taiga_hills': 0x86b783,
+  'the_end': 0x8eb971,
+  'end_highlands': 0x8eb971,
+  'end_midlands': 0x8eb971,
+  'small_end_islands': 0x8eb971,
+  'end_barrens': 0x8eb971,
+  'deep_warm_ocean': 0x8eb971,
+  'deep_lukewarm_ocean': 0x8eb971,
+  'deep_cold_ocean': 0x8eb971,
+  'deep_frozen_ocean': 0x8eb971,
+  'modified_gravelly_mountains': 0x8ab689,
+  'modified_jungle': 0x59c93c,
+  'modified_wooded_mountains': 0x8ab689,
+  'shattered_savanna_plateau_2': 0xbfb755,
+  'bog': 0x6a7039,
+  'haunted_woods': 0x507a32,
+  'tropical_island': 0x59c93c,
+  DEFAULT: 0x79c05a
+}
+
+const FOLIAGE_TINTS = {
+  'badlands': 0x9e814d,
+  'badlands_plateau': 0x9e814d,
+  'eroded_badlands': 0x9e814d,
+  'modified_badlands_plateau': 0x9e814d,
+  'modified_wooded_badlands_plateau': 0x9e814d,
+  'wooded_badlands_plateau': 0x9e814d,
+  'desert': 0xaea42a,
+  'desert_hills': 0xaea42a,
+  'desert_lakes': 0xaea42a,
+  'savanna': 0xaea42a,
+  'savanna_plateau': 0xaea42a,
+  'shattered_savanna': 0xaea42a,
+  'shattered_savanna_plateau': 0xaea42a,
+  'nether_wastes': 0xaea42a,
+  'soul_sand_valley': 0xaea42a,
+  'crimson_forest': 0xaea42a,
+  'warped_forest': 0x6ca39e,
+  'bamboo_jungle': 0x30bb0b,
+  'jungle': 0x30bb0b,
+  'jungle_edge': 0x3eb80e,
+  'jungle_hills': 0x30bb0b,
+  'bamboo_jungle_hills': 0x30bb0b,
+  'modified_jungle_edge': 0x3eb80e,
+  'plains': 0x77ab2f,
+  'sunflower_plains': 0x77ab2f,
+  'mountains': 0x74ab49,
+  'gravelly_mountains': 0x74ab49,
+  'wooded_mountains': 0x74ab49,
+  'mountain_edge': 0x74ab49,
+  'taiga': 0x68c464,
+  'taiga_hills': 0x68c464,
+  'taiga_mountains': 0x68c464,
+  'swamp': 0x6a7039,
+  'swamp_hills': 0x6a7039,
+  'forest': 0x59ae30,
+  'flower_forest': 0x59ae30,
+  'birch_forest': 0x83bb6d,
+  'birch_forest_hills': 0x83bb6d,
+  'dark_forest': 0x4a9331,
+  'dark_forest_hills': 0x4a9331,
+  'mushroom_fields': 0x55c93f,
+  'mushroom_field_shore': 0x55c93f,
+  'beach': 0x77ab2f,
+  'deep_ocean': 0x65a355,
+  'ocean': 0x65a355,
+  'warm_ocean': 0x65a355,
+  'lukewarm_ocean': 0x65a355,
+  'cold_ocean': 0x65a355,
+  'frozen_ocean': 0x65a355,
+  'river': 0x65a355,
+  'frozen_river': 0x65a355,
+  'stony_shore': 0x74ab49,
+  'snowy_beach': 0x83b593,
+  'snowy_tundra': 0x76ba9d,
+  'snowy_mountains': 0x76ba9d,
+  'ice_spikes': 0x76ba9d,
+  'snowy_taiga': 0x76ba9d,
+  'snowy_taiga_hills': 0x76ba9d,
+  'snowy_taiga_mountains': 0x76ba9d,
+  'stone_shore': 0x74ab49,
+  'tall_birch_forest': 0x83bb6d,
+  'tall_birch_hills': 0x83bb6d,
+  'giant_tree_taiga': 0x68c464,
+  'giant_spruce_taiga': 0x68c464,
+  'giant_tree_taiga_hills': 0x68c464,
+  'giant_spruce_taiga_hills': 0x68c464,
+  'the_end': 0x65a355,
+  'end_highlands': 0x65a355,
+  'end_midlands': 0x65a355,
+  'small_end_islands': 0x65a355,
+  'end_barrens': 0x65a355,
+  'deep_warm_ocean': 0x65a355,
+  'deep_lukewarm_ocean': 0x65a355,
+  'deep_cold_ocean': 0x65a355,
+  'deep_frozen_ocean': 0x65a355,
+  'modified_gravelly_mountains': 0x74ab49,
+  'modified_jungle': 0x30bb0b,
+  'modified_wooded_mountains': 0x74ab49,
+  'bog': 0x6a7039,
+  'haunted_woods': 0x4a9331,
+  'tropical_island': 0x30bb0b,
+  DEFAULT: 0x59ae30
+}
+
+const WATER_TINTS = {
+  'cold_ocean': 0x3d57d6,
+  'deep_cold_ocean': 0x3d57d6,
+  'frozen_ocean': 0x3938c9,
+  'deep_frozen_ocean': 0x3938c9,
+  'frozen_river': 0x3938c9,
+  'lukewarm_ocean': 0x45adf2,
+  'deep_lukewarm_ocean': 0x45adf2,
+  'swamp': 0x617b64,
+  'swamp_hills': 0x617b64,
+  'warm_ocean': 0x43d5ee,
+  'deep_warm_ocean': 0x43d5ee,
+  DEFAULT: 0x3f76e4
+}
+
+// Fixed (non-blendable) tints: birch/spruce leaves, lily pad
+const CONSTANT_TINTS = {
+  'birch_leaves': 0x80a755,
+  'spruce_leaves': 0x619961,
+  'lily_pad': 0x208030,
+  DEFAULT: 0x0
+}
+
+// Biome names introduced/renamed in 1.18+ mapped to their 1.16.2 equivalents.
+const BIOME_NAME_ALIASES = {
+  windswept_hills: 'mountains',
+  windswept_forest: 'wooded_mountains',
+  windswept_gravelly_hills: 'gravelly_mountains',
+  windswept_savanna: 'shattered_savanna',
+  sparse_jungle: 'jungle_edge',
+  old_growth_pine_taiga: 'giant_tree_taiga',
+  old_growth_spruce_taiga: 'giant_spruce_taiga',
+  old_growth_birch_forest: 'tall_birch_forest',
+  stony_shore: 'stone_shore',
+  snowy_plains: 'snowy_tundra',
+  frozen_peaks: 'snowy_mountains',
+  jagged_peaks: 'snowy_mountains',
+  snowy_slopes: 'snowy_mountains',
+  stony_peaks: 'mountains',
+  wooded_badlands: 'wooded_badlands_plateau',
+  mangrove_swamp: 'swamp',
+  grove: 'snowy_taiga',
+  snowy_taiga_grove: 'snowy_taiga'
+}
+
+// Radius options like in vanilla: neighborhood of blocks averaged per vertex.
+const RADIUS_OPTIONS = [
+  { label: '0', blocks: 0 },
+  { label: '3x3', blocks: 1 },
+  { label: '5x5', blocks: 2 },
+  { label: '7x7', blocks: 3 }
+]
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let state = { enabled: true, radiusIdx: 2 } // default: enabled, 5x5
+
+function loadState () {
   try {
-    const options = /** @type {any} */ (globalThis).options
-    const value = options ? options[key] : undefined
-    return value === undefined ? null : value
-  } catch {
-    return null
-  }
-}
-
-const isEnabled = () => readOption(KEY_ENABLED) !== false
-
-/** '0' → 0, '3x3' → 1, '5x5' → 2 (по умолчанию), '7x7' → 3. */
-const blendRadius = () => {
-  const value = readOption(KEY_RADIUS)
-  if (value === '0' || value === 0) return 0
-  if (value === '3x3') return 1
-  if (value === '7x7') return 3
-  return RADIUS_DEFAULT
-}
-
-const clamp = (/** @type {number} */ v, /** @type {number} */ min, /** @type {number} */ max) => (v < min ? min : v > max ? max : v)
-
-// #endregion
-
-// #region таблицы тинтов (точная копия data/pc/1.16.2/tints.json из minecraft-data,
-// как её читает месер в minecraft-renderer/src/mesher-shared/models.ts — включая
-// разрешение «последний ключ побеждает», поэтому значения всегда совпадают
-// с теми, что уже запечены в цветах вершин)
-
-const TINTS_GRASS = { badlands: 0x90814d, badlands_plateau: 0x90814d, eroded_badlands: 0x90814d, modified_badlands_plateau: 0x90814d, modified_wooded_badlands_plateau: 0x90814d, wooded_badlands_plateau: 0x90814d, desert: 0xbfb755, desert_hills: 0xbfb755, desert_lakes: 0xbfb755, savanna: 0xbfb755, savanna_plateau: 0xbfb755, shattered_savanna: 0xbfb755, shattered_savanna_plateau: 0xbfb755, nether_wastes: 0xbfb755, soul_sand_valley: 0xbfb755, crimson_forest: 0xbfb755, warped_forest: 0xbfb755, basalt_deltas: 0xbfb755, jungle: 0x59c93c, jungle_hills: 0x59c93c, modified_jungle: 0x59c93c, bamboo_jungle: 0x59c93c, bamboo_jungle_hills: 0x59c93c, jungle_edge: 0x64c73f, modified_jungle_edge: 0x64c73f, forest: 0x79c05a, flower_forest: 0x79c05a, wooded_hills: 0x79c05a, birch_forest: 0x88bb67, birch_forest_hills: 0x88bb67, tall_birch_forest: 0x88bb67, tall_birch_hills: 0x88bb67, dark_forest: 0x507a32, dark_forest_hills: 0x507a32, swamp: 0x4c763c, swamp_hills: 0x4c763c, plains: 0x91bd59, sunflower_plains: 0x91bd59, beach: 0x91bd59, ocean: 0x8eb971, deep_ocean: 0x8eb971, warm_ocean: 0x8eb971, deep_warm_ocean: 0x8eb971, lukewarm_ocean: 0x8eb971, deep_lukewarm_ocean: 0x8eb971, cold_ocean: 0x8eb971, deep_cold_ocean: 0x8eb971, deep_frozen_ocean: 0x8eb971, river: 0x8eb971, the_end: 0x8eb971, small_end_islands: 0x8eb971, end_barrens: 0x8eb971, end_midlands: 0x8eb971, end_highlands: 0x8eb971, the_void: 0x8eb971, mushroom_fields: 0x55c93f, mushroom_field_shore: 0x55c93f, mountains: 0x8ab689, mountain_edge: 0x8ab689, gravelly_mountains: 0x8ab689, modified_gravelly_mountains: 0x8ab689, wooded_mountains: 0x8ab689, stone_shore: 0x8ab689, snowy_beach: 0x83b593, giant_tree_taiga: 0x86b87f, giant_tree_taiga_hills: 0x86b87f, taiga: 0x86b783, taiga_hills: 0x86b783, taiga_mountains: 0x86b783, giant_spruce_taiga: 0x86b783, giant_spruce_taiga_hills: 0x86b783, snowy_tundra: 0x80b497, snowy_mountains: 0x80b497, ice_spikes: 0x80b497, snowy_taiga: 0x80b497, snowy_taiga_hills: 0x80b497, snowy_taiga_mountains: 0x80b497, frozen_ocean: 0x80b497, frozen_river: 0x80b497 }
-const TINTS_GRASS_DEFAULT = 0x79c05a
-
-const TINTS_FOLIAGE = { badlands: 0x9e814d, badlands_plateau: 0x9e814d, eroded_badlands: 0x9e814d, modified_badlands_plateau: 0x9e814d, modified_wooded_badlands_plateau: 0x9e814d, wooded_badlands_plateau: 0x9e814d, desert: 0xaea42a, desert_hills: 0xaea42a, desert_lakes: 0xaea42a, savanna: 0xaea42a, savanna_plateau: 0xaea42a, shattered_savanna: 0xaea42a, shattered_savanna_plateau: 0xaea42a, nether_wastes: 0xaea42a, soul_sand_valley: 0xaea42a, crimson_forest: 0xaea42a, warped_forest: 0xaea42a, basalt_deltas: 0xaea42a, jungle: 0x30bb0b, jungle_hills: 0x30bb0b, modified_jungle: 0x30bb0b, bamboo_jungle: 0x30bb0b, bamboo_jungle_hills: 0x30bb0b, jungle_edge: 0x3eb80f, modified_jungle_edge: 0x3eb80f, forest: 0x59ae30, flower_forest: 0x59ae30, wooded_hills: 0x59ae30, dark_forest: 0x59ae30, dark_forest_hills: 0x59ae30, birch_forest: 0x6ba941, birch_forest_hills: 0x6ba941, tall_birch_forest: 0x6ba941, tall_birch_hills: 0x6ba941, swamp: 0x6a7039, swamp_hills: 0x6a7039, plains: 0x77ab2f, sunflower_plains: 0x77ab2f, beach: 0x77ab2f, ocean: 0x71a74d, deep_ocean: 0x71a74d, warm_ocean: 0x71a74d, deep_warm_ocean: 0x71a74d, lukewarm_ocean: 0x71a74d, deep_lukewarm_ocean: 0x71a74d, cold_ocean: 0x71a74d, deep_cold_ocean: 0x71a74d, deep_frozen_ocean: 0x71a74d, river: 0x71a74d, the_end: 0x71a74d, small_end_islands: 0x71a74d, end_barrens: 0x71a74d, end_midlands: 0x71a74d, end_highlands: 0x71a74d, the_void: 0x71a74d, mushroom_fields: 0x2bbb0f, mushroom_field_shore: 0x2bbb0f, mountains: 0x6da36b, mountain_edge: 0x6da36b, gravelly_mountains: 0x6da36b, modified_gravelly_mountains: 0x6da36b, wooded_mountains: 0x6da36b, stone_shore: 0x6da36b, snowy_beach: 0x64a278, giant_tree_taiga: 0x68a55f, giant_tree_taiga_hills: 0x68a55f, taiga: 0x68a464, taiga_hills: 0x68a464, taiga_mountains: 0x68a464, giant_spruce_taiga: 0x68a464, giant_spruce_taiga_hills: 0x68a464, snowy_tundra: 0x60a17b, snowy_mountains: 0x60a17b, ice_spikes: 0x60a17b, snowy_taiga: 0x60a17b, snowy_taiga_hills: 0x60a17b, snowy_taiga_mountains: 0x60a17b, frozen_ocean: 0x60a17b, frozen_river: 0x60a17b }
-const TINTS_FOLIAGE_DEFAULT = 0x59ae30
-
-const TINTS_WATER = { cold_ocean: 0x3d57d6, deep_cold_ocean: 0x3d57d6, frozen_ocean: 0x3938c9, deep_frozen_ocean: 0x3938c9, frozen_river: 0x3938c9, lukewarm_ocean: 0x45adf2, deep_lukewarm_ocean: 0x45adf2, swamp: 0x617b64, swamp_hills: 0x617b64, warm_ocean: 0x43d5ee, deep_warm_ocean: 0x43d5ee }
-const TINTS_WATER_DEFAULT = 0x3f76e4
-
-const TINT_TABLES = {
-  grass: { map: TINTS_GRASS, def: TINTS_GRASS_DEFAULT },
-  foliage: { map: TINTS_FOLIAGE, def: TINTS_FOLIAGE_DEFAULT },
-  water: { map: TINTS_WATER, def: TINTS_WATER_DEFAULT }
-}
-
-/** hex → [r, g, b] 0..1 (кэш). */
-const tintRgbCache = new Map()
-const tintRgb = (/** @type {number} */ hex) => {
-  let rgb = tintRgbCache.get(hex)
-  if (!rgb) {
-    rgb = [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255]
-    tintRgbCache.set(hex, rgb)
-  }
-  return rgb
-}
-
-/** Тинт категории для имени биома — та же логика, что prepareTints в месере. */
-const biomeTintCache = new Map()
-const biomeTint = (/** @type {string} */ category, /** @type {string} */ biomeName) => {
-  const key = category + ':' + biomeName
-  let rgb = biomeTintCache.get(key)
-  if (!rgb) {
-    const table = TINT_TABLES[category]
-    rgb = tintRgb(table.map[biomeName] ?? table.def)
-    biomeTintCache.set(key, rgb)
-  }
-  return rgb
-}
-
-// #endregion
-
-// #region какие блоки тинтованы биомом (по логике месера: tintindex === 0 →
-// grass | foliage | water | constant; constant и нетинтованные не трогаем)
-
-/**
- * Значение: 'all' — все грани блока тинтованы, 'up' — только грань вверх
- * (grass_block: тинтована только верхняя текстура). Возвращаемая категория
- * из categoryForBlock: 'grass' | 'up-grass' | 'foliage' | 'water'.
- */
-const TINTED_BLOCKS = {
-  grass_block: 'up',
-  grass: 'grass', short_grass: 'grass', tallgrass: 'grass', tall_grass: 'grass',
-  fern: 'grass', large_fern: 'grass', double_plant: 'grass',
-  sugar_cane: 'grass', reeds: 'grass',
-  kelp: 'grass', kelp_plant: 'grass', seagrass: 'grass', tall_seagrass: 'grass',
-  bamboo: 'grass',
-  wheat: 'grass', carrots: 'grass', potatoes: 'grass', beetroots: 'grass', sweet_berry_bush: 'grass',
-  bush: 'grass', firefly_bush: 'grass', short_dry_grass: 'grass', tall_dry_grass: 'grass', leaf_litter: 'grass',
-  sunflower: 'grass', lilac: 'grass', rose_bush: 'grass', peony: 'grass', pitcher_plant: 'grass',
-  oak_leaves: 'foliage', jungle_leaves: 'foliage', acacia_leaves: 'foliage',
-  dark_oak_leaves: 'foliage', mangrove_leaves: 'foliage',
-  azalea_leaves: 'foliage', flowering_azalea_leaves: 'foliage',
-  vine: 'foliage',
-  water: 'water', flowing_water: 'water', bubble_column: 'water'
-}
-
-const categoryForBlock = (/** @type {string | null | undefined} */ blockName) => {
-  if (!blockName) return null
-  const entry = TINTED_BLOCKS[blockName]
-  if (!entry) return null
-  return entry === 'up' ? 'up-grass' : entry
-}
-
-// #endregion
-
-// #region состояние
-
-const state = {
-  /** @type {any} */ renderer: null,
-  /** @type {any} */ scanTimer: 0,
-  /** @type {number} */ inFlight: 0,
-  /** @type {number} */ lastRadius: RADIUS_DEFAULT,
-  /** @type {boolean} */ warnedDataSource: false,
-  /** Состояние на каждый глобальный буфер (opaque / blend): layout-версия и секции. */
-  /** @type {Map<any, { layout: number, sections: Map<string, any> }>} */ buffers: new Map(),
-  /** Состояние pooled-мешей sectionObjects[key].mesh. */
-  /** @type {Map<string, any>} */ pooled: new Map()
-}
-
-const biomeIdCache = new Map() // 'x,y,z' → biomeId | -1
-const blendedTintCache = new Map() // 'cat|x,y,z' → [br, bg, bb, ownR, ownG, ownB] | null
-
-const resetCaches = () => {
-  biomeIdCache.clear()
-  blendedTintCache.clear()
-}
-
-// #endregion
-
-// #region доступ к данным (bot.world + loadedData)
-
-const getBotWorld = () => {
-  const bot = /** @type {any} */ (globalThis).bot
-  return bot && bot.world ? bot.world : null
-}
-
-const getBiomesList = () => {
-  const loadedData = /** @type {any} */ (globalThis).loadedData
-  return loadedData && loadedData.biomes ? loadedData.biomes : null
-}
-
-const biomeNameAt = (/** @type {string} */ key) => {
-  const id = biomeIdCache.get(key)
-  if (id === undefined || id < 0) return null
-  const biomes = getBiomesList()
-  const biome = biomes ? biomes[id] : null
-  return biome && biome.name ? biome.name : null
-}
-
-/** Батч-загрузка биомов (world.getBiome асинхронный). -1 — недоступно. */
-const loadBiomes = async (/** @type {string[]} */ keys) => {
-  const world = getBotWorld()
-  if (!world || typeof world.getBiome !== 'function') return
-  const missing = keys.filter(key => !biomeIdCache.has(key))
-  if (!missing.length) return
-  await Promise.all(missing.map(async key => {
-    try {
-      const [x, y, z] = key.split(',').map(Number)
-      const id = await world.getBiome({ x, y, z })
-      biomeIdCache.set(key, typeof id === 'number' ? id : -1)
-    } catch {
-      biomeIdCache.set(key, -1)
-    }
-  }))
-  if (biomeIdCache.size > 120000) biomeIdCache.clear()
-}
-
-/** Батч-загрузка имён блоков ячеек. */
-const loadBlockNames = async (/** @type {string[]} */ cells) => {
-  const world = getBotWorld()
-  /** @type {Map<string, string | null>} */
-  const names = new Map()
-  if (!world || typeof world.getBlock !== 'function') return names
-  const CHUNK = 128
-  for (let i = 0; i < cells.length; i += CHUNK) {
-    const part = cells.slice(i, i + CHUNK)
-    await Promise.all(part.map(async cell => {
-      try {
-        const [x, y, z] = cell.split(',').map(Number)
-        const block = await world.getBlock({ x, y, z })
-        names.set(cell, block && block.name && block.name !== 'air' ? block.name : null)
-      } catch {
-        names.set(cell, null)
+    const raw = globalThis.localStorage?.getItem(STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (typeof parsed.enabled === 'boolean') state.enabled = parsed.enabled
+      if (Number.isInteger(parsed.radiusIdx) && parsed.radiusIdx >= 0 && parsed.radiusIdx < RADIUS_OPTIONS.length) {
+        state.radiusIdx = parsed.radiusIdx
       }
-    }))
-  }
-  return names
+    }
+  } catch {}
 }
 
-const withTimeout = async (/** @type {Promise<any>} */ promise, /** @type {number} */ ms) => {
-  let timer = 0
+function saveState () {
+  try { globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(state)) } catch {}
+}
+
+function getBot () { return globalThis.bot }
+
+function playerPos () {
   try {
-    return await Promise.race([
-      promise,
-      new Promise((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('section timeout')), ms)
-      })
-    ])
-  } finally {
-    clearTimeout(timer)
+    const p = getBot()?.entity?.position
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.z)) return p
+  } catch {}
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Biome colors
+// ---------------------------------------------------------------------------
+const colorCache = new Map() // biome id -> {grass, foliage, water} as [r,g,b] 0..255
+
+function resolveTints (biomeName) {
+  if (!biomeName) return null
+  const name = BIOME_NAME_ALIASES[biomeName] || biomeName
+  const g = GRASS_TINTS[name] ?? GRASS_TINTS.DEFAULT
+  const f = FOLIAGE_TINTS[name] ?? FOLIAGE_TINTS.DEFAULT
+  const w = WATER_TINTS[name] ?? WATER_TINTS.DEFAULT
+  return {
+    grass: [(g >> 16) & 255, (g >> 8) & 255, g & 255],
+    foliage: [(f >> 16) & 255, (f >> 8) & 255, f & 255],
+    water: [(w >> 16) & 255, (w >> 8) & 255, w & 255]
   }
 }
 
-// #endregion
-
-// #region геометрия: единый доступ к квадам глобального буфера и pooled-меша
-
-/**
- * worldPos вершины = sectionOrigin + localPosition + 8
- * (месер пишет локальные позиции (x&15) - 8 в обоих путях; у глобального буфера
- * sectionOrigin = a_origin + renderOrigin буфера = sx, у pooled — worldX/Y/Z секции).
- */
-const buildSectionView = (
-    /** @type {any} */ colorsAttr,
-    /** @type {any} */ positionAttr,
-    /** @type {any} */ indexAttr, // null для глобального буфера: вершины идут по 4 подряд
-    /** @type {[number, number, number]} */ sectionOrigin,
-    /** @type {number} */ quadCount,
-    /** @type {number} */ vertexBase
-) => {
-  const positions = positionAttr.array
-  const colors = colorsAttr.array
-  const indices = indexAttr ? indexAttr.array : null
-  const ox = sectionOrigin[0]
-  const oy = sectionOrigin[1]
-  const oz = sectionOrigin[2]
-
-  /** Float-смещения 4 углов квада внутри positions/colors. */
-  const quadFloatOffsets = (/** @type {number} */ quad) => {
-    const base = (vertexBase + quad * 4) * 3
-    if (!indices) return [base, base + 3, base + 6, base + 9]
-    const i0 = quad * 6
-    const iEnd = Math.min(i0 + 6, indices.length)
-    /** @type {number[]} */
-    const out = []
-    for (let i = i0; i < iEnd && out.length < 4; i++) {
-      const value = indices[i] * 3
-      if (!out.includes(value)) out.push(value)
-    }
-    return out
-  }
-
-  const quadWorldCorners = (/** @type {number} */ quad) => {
-    const offs = quadFloatOffsets(quad)
-    /** @type {number[][]} */
-    const corners = []
-    for (const off of offs) {
-      const x = ox + positions[off] + 8
-      const y = oy + positions[off + 1] + 8
-      const z = oz + positions[off + 2] + 8
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null
-      corners.push([x, y, z])
-    }
-    return corners
-  }
-
-  return { colors, quadCount, quadFloatOffsets, quadWorldCorners }
+function colorsForBiomeId (id) {
+  if (!Number.isFinite(id) || id < 0) return null
+  const cached = colorCache.get(id)
+  if (cached) return cached
+  let name
+  try { name = getBot()?.registry?.biomesArray?.[id]?.name } catch {}
+  const resolved = resolveTints(name)
+  if (resolved) colorCache.set(id, resolved)
+  return resolved
 }
 
-/** Центроид и нормаль квада (порядок вершин как у месера даёт внешнюю нормаль). */
-const quadCentroidNormal = (/** @type {number[][]} */ corners) => {
-  const [p0, p1, p2] = corners
-  const e1x = p1[0] - p0[0]; const e1y = p1[1] - p0[1]; const e1z = p1[2] - p0[2]
-  const e2x = p2[0] - p0[0]; const e2y = p2[1] - p0[1]; const e2z = p2[2] - p0[2]
-  let nx = e1y * e2z - e1z * e2y
-  let ny = e1z * e2x - e1x * e2z
-  let nz = e1x * e2y - e1y * e2x
-  const len = Math.sqrt(nx * nx + ny * ny + nz * nz)
-  if (!(len > 1e-8)) return null
-  nx /= len; ny /= len; nz /= len
-  let cx = 0; let cy = 0; let cz = 0
-  for (const p of corners) { cx += p[0]; cy += p[1]; cz += p[2] }
-  const inv = 1 / corners.length
-  return { cx: cx * inv, cy: cy * inv, cz: cz * inv, nx, ny, nz }
-}
+// ---------------------------------------------------------------------------
+// Column biome map (region textures)
+// ---------------------------------------------------------------------------
+const biomeIdBuf = new Int16Array(MAP_SIZE * MAP_SIZE) // -1 = unknown
+let mapOriginX = 0
+let mapOriginZ = 0
+const paintedChunks = new Set()
+let mapDirty = true
 
-/** Быстрый FNV-подобный хэш куска color-атрибута (каждая 4-я вершина). */
-const hashColorRange = (/** @type {Float32Array} */ array, /** @type {number} */ from, /** @type {number} */ to) => {
-  let h = 0x811c9dc5 | 0
-  const end = Math.min(to, array.length)
-  for (let i = from; i < end; i += 12) {
-    h = Math.imul(h ^ ((array[i] * 4096) | 0), 16777619)
-    h = Math.imul(h ^ ((array[i + 1] * 4096) | 0), 16777619)
-    h = Math.imul(h ^ ((array[i + 2] * 4096) | 0), 16777619)
-  }
-  return (h >>> 0) + ':' + (end - from)
-}
+const SAT_STRIDE = MAP_SIZE + 1
+let sat = null // summed-area tables: {gr, gg, gb, fr, fg, fb, cnt}
 
-// #endregion
-
-// #region тинты: средний по радиусу и собственный
-
-/**
- * [blendedR, blendedG, blendedB, ownR, ownG, ownB] для ячейки, либо null.
- * Неизвестные соседи считаются своим биомом (стратегия «не портить»).
- */
-const blendedAndOwnTint = (/** @type {string} */ category, /** @type {number} */ x, /** @type {number} */ y, /** @type {number} */ z, /** @type {number} */ r) => {
-  const cacheKey = category + '|' + x + ',' + y + ',' + z
-  if (blendedTintCache.has(cacheKey)) return blendedTintCache.get(cacheKey)
-
-  const ownBiome = biomeNameAt(x + ',' + y + ',' + z)
-  const own = ownBiome ? biomeTint(category, ownBiome) : null
-  if (!own) {
-    if (blendedTintCache.size > 60000) blendedTintCache.clear()
-    blendedTintCache.set(cacheKey, null)
-    return null
-  }
-  let br = 0; let bg = 0; let bb = 0
-  const n = (2 * r + 1) * (2 * r + 1)
-  for (let dz = -r; dz <= r; dz++) {
-    for (let dx = -r; dx <= r; dx++) {
-      const neighborBiome = biomeNameAt((x + dx) + ',' + y + ',' + (z + dz))
-      const tint = biomeTint(category, neighborBiome || /** @type {string} */ (ownBiome))
-      br += tint[0]; bg += tint[1]; bb += tint[2]
-    }
-  }
-  const result = [br / n, bg / n, bb / n, own[0], own[1], own[2]]
-  if (blendedTintCache.size > 60000) blendedTintCache.clear()
-  blendedTintCache.set(cacheKey, result)
-  return result
-}
-
-// #endregion
-
-// #region загрузка на GPU
-
-/** Пометить диапазон color-атрибута к загрузке (частично, если буфер «спокоен»). */
-const markColorRangeUploaded = (/** @type {any} */ buffer, /** @type {any} */ colorsAttr, /** @type {number} */ floatStart, /** @type {number} */ floatCount) => {
-  const quiet = !buffer || (
-      (!buffer.getPendingDirtyRanges || buffer.getPendingDirtyRanges().length === 0) &&
-      (!buffer.hasPendingReplace || !buffer.hasPendingReplace())
-  )
-  if (quiet && typeof colorsAttr.addUpdateRange === 'function') {
-    colorsAttr.addUpdateRange(floatStart, floatCount)
-  }
-  colorsAttr.needsUpdate = true
-}
-
-// #endregion
-
-// #region очередь секций
-
-const queue = []
-
-const enqueue = (/** @type {any} */ rec) => {
-  if (rec.inFlight || rec.queued) return
-  rec.queued = true
-  queue.push(rec)
-}
-
-/**
- * Обработка одной секции: снять оригинал, найти тинтованные грани, применить
- * отношение тинтов, пометить загрузку и зафиксировать ожидаемый хэш.
- */
-const processOne = async (/** @type {any} */ rec) => {
-  const desc = rec.pendingDesc
-  if (!desc) return
-  const radius = blendRadius()
-  const view = buildSectionView(desc.colorsAttr, desc.positionAttr, desc.indexAttr, desc.sectionOrigin, desc.quadCount, desc.vertexBase)
-  const colors = desc.colorsAttr.array
-
-  // оригинал до любых записей (для отката при выключении/смене радиуса)
-  const original = desc.kind === 'buffer'
-      ? colors.slice(desc.floatStart, desc.floatStart + desc.floatCount)
-      : colors.slice(0, colors.length)
-
-  // 1) кандидаты: хроматичные квады + их ячейки блока
-  /** @type {Map<string, number[]>} */
-  const cellQuads = new Map()
-  for (let quad = 0; quad < view.quadCount; quad++) {
-    const corners = view.quadWorldCorners(quad)
-    if (!corners) continue
-    const cn = quadCentroidNormal(corners)
-    if (!cn) continue
-    let chromatic = false
-    for (const off of view.quadFloatOffsets(quad)) {
-      const r = view.colors[off]
-      const g = view.colors[off + 1]
-      const b = view.colors[off + 2]
-      if (Math.abs(r - g) > 0.004 || Math.abs(g - b) > 0.004) { chromatic = true; break }
-    }
-    if (!chromatic) continue
-    // ячейка блока-владельца: чуть внутрь от нормали (грани лежат на границе блока)
-    const bx = Math.floor(cn.cx - cn.nx * 0.01)
-    const by = Math.floor(cn.cy - cn.ny * 0.01)
-    const bz = Math.floor(cn.cz - cn.nz * 0.01)
-    if (!Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz)) continue
-    const cellKey = bx + ',' + by + ',' + bz
-    let list = cellQuads.get(cellKey)
-    if (!list) { list = []; cellQuads.set(cellKey, list) }
-    list.push(quad)
-  }
-  if (!cellQuads.size) return
-
-  // 2) имена блоков ячеек → категории тинта
-  const blockNames = await loadBlockNames([...cellQuads.keys()])
-  /** @type {Map<string, { quads: number[], cell: [number, number, number], category: string }>} */
-  const tinted = new Map()
-  for (const [cellKey, quads] of cellQuads) {
-    const rawCategory = categoryForBlock(blockNames.get(cellKey))
-    if (!rawCategory) continue
-    const category = rawCategory === 'up-grass' ? 'grass' : rawCategory
-    /** @type {number[]} */
-    const accepted = []
-    for (const quad of quads) {
-      const cn = quadCentroidNormal(/** @type {number[][]} */ (view.quadWorldCorners(quad)))
-      if (!cn) continue
-      if (rawCategory === 'up-grass' && cn.ny <= 0.6) continue
-      accepted.push(quad)
-    }
-    if (!accepted.length) continue
-    const parts = cellKey.split(',').map(Number)
-    tinted.set(cellKey, { quads: accepted, cell: [parts[0], parts[1], parts[2]], category })
-  }
-  if (!tinted.size) return
-
-  // 3) биомы центральных ячеек и всех соседей в радиусе (одним батчем)
-  /** @type {Set<string>} */
-  const needed = new Set()
-  for (const [, info] of tinted) {
-    const [bx, by, bz] = info.cell
-    for (let dz = -radius; dz <= radius; dz++) {
-      for (let dx = -radius; dx <= radius; dx++) {
-        needed.add((bx + dx) + ',' + by + ',' + (bz + dz))
-      }
-    }
-  }
-  await loadBiomes([...needed])
-
-  // 4) запись: цвет × blended / own
-  let minOff = Infinity
-  let maxOff = -Infinity
-  let writes = 0
-  for (const [, info] of tinted) {
-    const [bx, by, bz] = info.cell
-    const pair = blendedAndOwnTint(info.category, bx, by, bz, radius)
-    if (!pair) continue
-    const rr = pair[3] > 1e-6 ? pair[0] / pair[3] : 1
-    const rg = pair[4] > 1e-6 ? pair[1] / pair[4] : 1
-    const rb = pair[5] > 1e-6 ? pair[2] / pair[5] : 1
-    if (!Number.isFinite(rr) || !Number.isFinite(rg) || !Number.isFinite(rb)) continue
-    if (Math.abs(rr - 1) < 5e-5 && Math.abs(rg - 1) < 5e-5 && Math.abs(rb - 1) < 5e-5) continue
-    for (const quad of info.quads) {
-      for (const off of view.quadFloatOffsets(quad)) {
-        view.colors[off] = clamp(view.colors[off] * rr, 0, 4)
-        view.colors[off + 1] = clamp(view.colors[off + 1] * rg, 0, 4)
-        view.colors[off + 2] = clamp(view.colors[off + 2] * rb, 0, 4)
-      }
-      for (const off of view.quadFloatOffsets(quad)) {
-        if (off < minOff) minOff = off
-        if (off + 3 > maxOff) maxOff = off + 3
-      }
-      writes++
-    }
-  }
-  if (!writes || minOff === Infinity) return
-
-  // 5) фиксация результата
-  if (rec.kind === 'buffer') {
-    rec.original = original
-    rec.slotStart = desc.slotStart
-    rec.slotCount = desc.slotCount
-    markColorRangeUploaded(desc.buffer, desc.colorsAttr, minOff, maxOff - minOff)
-    rec.expectedHash = hashColorRange(colors, desc.floatStart, desc.floatStart + desc.floatCount)
-  } else {
-    rec.original = original
-    rec.attr = desc.colorsAttr
-    desc.colorsAttr.needsUpdate = true
-    rec.expectedHash = hashColorRange(colors, 0, colors.length)
-  }
-  rec.needBlend = false
-  rec.blendedRadius = radius
-  // радиус мог смениться, пока секция обрабатывалась — оставляем на переобработку
-  if (radius !== blendRadius()) rec.needBlend = true
-}
-
-const pumpQueue = () => {
-  while (queue.length && state.inFlight < MAX_CONCURRENT_SECTIONS) {
-    const rec = queue.shift()
-    rec.queued = false
-    rec.inFlight = true
-    state.inFlight++
-    void withTimeout(processOne(rec), SECTION_TIMEOUT_MS).catch(() => {
-      // таймаут/ошибка: expectedHash не зафиксирован → секция будет переобработана
-    }).finally(() => {
-      rec.inFlight = false
-      rec.pendingDesc = null
-      state.inFlight--
-    })
+function ensureMapAnchor () {
+  const p = playerPos()
+  if (!p) return
+  const half = MAP_SIZE / 2
+  const wantX = Math.floor((p.x - half) / 16) * 16
+  const wantZ = Math.floor((p.z - half) / 16) * 16
+  if (wantX !== mapOriginX || wantZ !== mapOriginZ) {
+    mapOriginX = wantX
+    mapOriginZ = wantZ
+    biomeIdBuf.fill(-1)
+    paintedChunks.clear()
+    mapDirty = true
   }
 }
 
-// #endregion
-
-// #region сканирование: обнаружение новых/изменённых секций
-
-const collectBufferChanges = (/** @type {any} */ buffer) => {
-  if (!buffer || !buffer.sectionSlots || !buffer.mesh || !buffer.mesh.geometry) return
-  const geometry = buffer.mesh.geometry
-  const colorsAttr = geometry.attributes.color
-  const positionAttr = geometry.attributes.position
-  const originAttr = geometry.attributes.a_origin
-  if (!colorsAttr || !positionAttr || !originAttr || !buffer.sectionSlots.size) return
-
-  let bufferState = state.buffers.get(buffer)
-  if (!bufferState) {
-    bufferState = { layout: -1, sections: new Map() }
-    state.buffers.set(buffer, bufferState)
-  }
-  const layoutChanged = buffer.layoutVersion !== bufferState.layout
-  bufferState.layout = buffer.layoutVersion
-
-  if (layoutChanged) {
-    // новые секции: слоты без rec — добавить
-    for (const [key, slot] of buffer.sectionSlots) {
-      if (!bufferState.sections.has(key)) {
-        bufferState.sections.set(key, {
-          kind: 'buffer', buffer, key,
-          slotStart: slot.start, slotCount: slot.count,
-          expectedHash: -1, needBlend: false,
-          /** @type {any} */ original: null, inFlight: false, queued: false,
-          /** @type {any} */ pendingDesc: null
-        })
-      }
-    }
-    // проверить отслеживаемые: перезапись массива ремешем → хэш изменится
-    for (const [key, rec] of bufferState.sections) {
-      if (rec.inFlight) continue
-      const slot = buffer.sectionSlots.get(key)
-      if (!slot) { bufferState.sections.delete(key); continue }
-      const floatStart = slot.start * 4 * 3
-      const floatCount = slot.count * 4 * 3
-      if (floatStart + floatCount > colorsAttr.array.length) { bufferState.sections.delete(key); continue }
-      rec.slotStart = slot.start
-      rec.slotCount = slot.count
-      const hash = hashColorRange(colorsAttr.array, floatStart, floatStart + floatCount)
-      if (rec.expectedHash !== hash) {
-        rec.expectedHash = hash
-        rec.needBlend = true
-      }
-    }
-  }
-
-  // переотправка зависших/необработанных — независимо от layout
-  const renderOrigin = buffer.renderOrigin || { x: 0, y: 0, z: 0 }
-  for (const [key, rec] of bufferState.sections) {
-    if (!rec.needBlend || rec.inFlight || rec.queued || rec.pendingDesc) continue
-    const slot = buffer.sectionSlots.get(key)
-    if (!slot) { bufferState.sections.delete(key); continue }
-    const floatStart = slot.start * 4 * 3
-    if (floatStart + 3 > originAttr.array.length) continue
-    const ao = originAttr.array
-    rec.pendingDesc = {
-      kind: 'buffer',
-      buffer,
-      key,
-      colorsAttr,
-      positionAttr,
-      indexAttr: null,
-      sectionOrigin: [ao[floatStart] + renderOrigin.x, ao[floatStart + 1] + renderOrigin.y, ao[floatStart + 2] + renderOrigin.z],
-      quadCount: slot.count,
-      vertexBase: slot.start * 4,
-      slotStart: slot.start,
-      slotCount: slot.count,
-      floatStart,
-      floatCount: slot.count * 4 * 3
-    }
-    enqueue(rec)
-  }
-}
-
-const collectPooledChanges = (/** @type {any} */ renderer) => {
-  const sectionObjects = renderer.sectionObjects
-  if (!sectionObjects) return
-  for (const key in sectionObjects) {
-    const sectionObject = sectionObjects[key]
-    if (!sectionObject) continue
-    const mesh = sectionObject.mesh || (sectionObject.isMesh && sectionObject.geometry && sectionObject.geometry.attributes && sectionObject.geometry.attributes.color ? sectionObject : null)
-    const geometry = mesh && mesh.geometry
-    const colorsAttr = geometry && geometry.attributes && geometry.attributes.color
-    const positionAttr = geometry && geometry.attributes && geometry.attributes.position
-    if (!colorsAttr || !positionAttr) continue
-
-    let rec = state.pooled.get(key)
-    if (!rec || rec.attr !== colorsAttr) {
-      rec = {
-        kind: 'pooled', key,
-        /** @type {any} */ attr: colorsAttr,
-        expectedHash: -1, checkedVersion: -1, needBlend: false,
-        /** @type {any} */ original: null, inFlight: false, queued: false,
-        /** @type {any} */ pendingDesc: null
-      }
-      state.pooled.set(key, rec)
-    }
-    if (rec.inFlight) continue
-
-    // дешёвый датчик изменений: версия атрибута растёт при любом needsUpdate
-    const version = colorsAttr.version
-    if (rec.checkedVersion === version && !rec.needBlend) continue
-    rec.checkedVersion = version
-    const hash = hashColorRange(colorsAttr.array, 0, colorsAttr.array.length)
-    if (rec.expectedHash !== hash) {
-      rec.expectedHash = hash
-      rec.needBlend = true
-    }
-    if (!rec.needBlend || rec.queued || rec.pendingDesc) continue
-
-    let sx; let sy; let sz
-    if (typeof sectionObject.worldX === 'number' && typeof sectionObject.worldY === 'number' && typeof sectionObject.worldZ === 'number') {
-      sx = sectionObject.worldX; sy = sectionObject.worldY; sz = sectionObject.worldZ
-    } else {
-      const parts = key.split(',').map(Number)
-      sx = parts[0]; sy = parts[1]; sz = parts[2]
-    }
-    const indexAttr = geometry.index || null
-    const quadCount = indexAttr ? Math.floor(indexAttr.array.length / 6) : Math.floor(colorsAttr.array.length / 12)
-    if (quadCount <= 0) continue
-    rec.pendingDesc = {
-      kind: 'pooled',
-      buffer: null,
-      key,
-      colorsAttr,
-      positionAttr,
-      indexAttr,
-      sectionOrigin: [sx, sy, sz],
-      quadCount,
-      vertexBase: 0,
-      floatStart: 0,
-      floatCount: colorsAttr.array.length
-    }
-    enqueue(rec)
-  }
-}
-
-// #endregion
-
-// #region восстановление оригинальных цветов
-
-const restoreBufferSection = (/** @type {any} */ rec) => {
-  if (!rec.original || !rec.buffer) return
-  const buffer = rec.buffer
-  const slot = buffer.sectionSlots && buffer.sectionSlots.get(rec.key)
-  if (!slot || slot.start !== rec.slotStart || slot.count !== rec.slotCount) return
-  const colorsAttr = buffer.mesh && buffer.mesh.geometry && buffer.mesh.geometry.attributes.color
-  if (!colorsAttr) return
-  const floatStart = rec.slotStart * 4 * 3
-  const floatCount = rec.slotCount * 4 * 3
-  if (floatStart + floatCount > colorsAttr.array.length || rec.original.length !== floatCount) return
-  colorsAttr.array.set(rec.original, floatStart)
-  markColorRangeUploaded(buffer, colorsAttr, floatStart, floatCount)
-}
-
-const restorePooledSection = (/** @type {any} */ rec) => {
-  if (!rec.original || !rec.attr) return
-  const array = rec.attr.array
-  if (!array || array.length !== rec.original.length) return
-  array.set(rec.original)
-  rec.attr.needsUpdate = true
-}
-
-const restoreAll = () => {
-  for (const bufferState of state.buffers.values()) {
-    for (const rec of bufferState.sections.values()) {
-      try { restoreBufferSection(rec) } catch { /* секция могла исчезнуть */ }
-    }
-  }
-  for (const rec of state.pooled.values()) {
-    try { restorePooledSection(rec) } catch { /* аналогично */ }
-  }
-}
-
-// #endregion
-
-// #region тик
-
-let cleanupCounter = 0
-
-const cleanupStale = () => {
-  for (const [buffer, bufferState] of state.buffers) {
-    if (!buffer || !buffer.sectionSlots) { state.buffers.delete(buffer); continue }
-    for (const key of [...bufferState.sections.keys()]) {
-      if (!buffer.sectionSlots.has(key)) bufferState.sections.delete(key)
-    }
-  }
-  const sectionObjects = state.renderer && state.renderer.sectionObjects
-  if (!sectionObjects) {
-    state.pooled.clear()
-    return
-  }
-  for (const key of [...state.pooled.keys()]) {
-    if (!sectionObjects[key]) state.pooled.delete(key)
-  }
-  if (queue.length > 400) queue.length = 0
-}
-
-const tick = () => {
+function sampleColumnBiome (column, lx, lz, fallbackY) {
+  let y
   try {
-    const renderer = state.renderer
-    if (!renderer || /** @type {any} */ (globalThis).world !== renderer) return
-    if (!getBiomesList() || !getBotWorld()) {
-      if (!state.warnedDataSource && !getBotWorld()) {
-        state.warnedDataSource = true
-        console.info(LOG_PREFIX, 'ожидание window.bot (данные мира появятся после входа)')
-      }
-      return
-    }
+    const h = column.getHeight?.({ x: lx, z: lz })
+    if (Number.isFinite(h)) y = h
+  } catch {}
+  if (!Number.isFinite(y)) y = fallbackY
+  try {
+    const id = column.getBiome?.({ x: lx, y: Math.round(y), z: lz })
+    if (Number.isFinite(id)) return id | 0
+  } catch {}
+  return -1
+}
 
-    const radius = blendRadius()
-    if (!isEnabled() || radius === 0) {
-      if (state.lastRadius !== 0 && (state.buffers.size || state.pooled.size)) {
-        restoreAll()
-      }
-      state.lastRadius = 0
-      return
+// Paints up to maxChunks chunk columns of biome data into biomeIdBuf.
+function paintChunks (maxChunks) {
+  const world = getBot()?.world
+  if (!world?.getColumn) return 0
+  const p = playerPos()
+  const fallbackY = p ? Math.round(p.y) : 63
+  const baseCx = Math.floor(mapOriginX / 16)
+  const baseCz = Math.floor(mapOriginZ / 16)
+  const chunksPerSide = MAP_SIZE / 16
+
+  const pairs = []
+  for (let ix = 0; ix < chunksPerSide; ix++) {
+    for (let iz = 0; iz < chunksPerSide; iz++) {
+      if (!paintedChunks.has(ix + ',' + iz)) pairs.push([ix, iz])
     }
-    if (state.lastRadius !== radius) {
-      // смена радиуса: вернуть оригиналы и принудительно переобработать все
-      // отслеживаемые секции (expectedHash сбрасывается — mismatch сам поставит needBlend;
-      // rec НЕ очищаем, чтобы секции переобнаружились без ожидания ремеша)
-      restoreAll()
-      for (const bufferState of state.buffers.values()) {
-        for (const rec of bufferState.sections.values()) {
-          rec.needBlend = true
-          rec.expectedHash = -1
-          rec.pendingDesc = null
-          rec.queued = false
+  }
+  if (!pairs.length) return 0
+
+  if (p) {
+    const pcx = p.x / 16
+    const pcz = p.z / 16
+    pairs.sort((a, b) =>
+        ((baseCx + a[0] + 0.5 - pcx) ** 2 + (baseCz + a[1] + 0.5 - pcz) ** 2) -
+        ((baseCx + b[0] + 0.5 - pcx) ** 2 + (baseCz + b[1] + 0.5 - pcz) ** 2))
+  }
+
+  let painted = 0
+  for (const [ix, iz] of pairs) {
+    if (painted >= maxChunks) break
+    const cx = baseCx + ix
+    const cz = baseCz + iz
+    let column
+    try { column = world.getColumn(cx, cz) } catch {}
+    if (!column) continue // not loaded yet, retry later
+    for (let lx = 0; lx < 16; lx++) {
+      for (let lz = 0; lz < 16; lz++) {
+        const tx = cx * 16 + lx - mapOriginX
+        const tz = cz * 16 + lz - mapOriginZ
+        if (tx < 0 || tz < 0 || tx >= MAP_SIZE || tz >= MAP_SIZE) continue
+        biomeIdBuf[tz * MAP_SIZE + tx] = sampleColumnBiome(column, lx, lz, fallbackY)
+      }
+    }
+    paintedChunks.add(ix + ',' + iz)
+    mapDirty = true
+    painted++
+  }
+  return painted
+}
+
+function clearChunkRegion (cx, cz) {
+  for (let lx = 0; lx < 16; lx++) {
+    for (let lz = 0; lz < 16; lz++) {
+      const tx = cx * 16 + lx - mapOriginX
+      const tz = cz * 16 + lz - mapOriginZ
+      if (tx < 0 || tz < 0 || tx >= MAP_SIZE || tz >= MAP_SIZE) continue
+      biomeIdBuf[tz * MAP_SIZE + tx] = -1
+    }
+  }
+  mapDirty = true
+}
+
+// ---------------------------------------------------------------------------
+// Blended colormap rebuild (2D summed-area tables -> RGBA textures)
+// ---------------------------------------------------------------------------
+function ensureSat () {
+  if (sat) return
+  const n = SAT_STRIDE * SAT_STRIDE
+  sat = {
+    gr: new Float64Array(n),
+    gg: new Float64Array(n),
+    gb: new Float64Array(n),
+    fr: new Float64Array(n),
+    fg: new Float64Array(n),
+    fb: new Float64Array(n),
+    wr: new Float64Array(n),
+    wg: new Float64Array(n),
+    wb: new Float64Array(n),
+    cnt: new Float64Array(n)
+  }
+}
+
+// Blended color average over a square window (radius r blocks) via SAT.
+// cat: 0 = grass, 1 = foliage, 2 = water.
+// Returns [r, g, b] 0..255 or null when there is no data in the window.
+const SAT_KEYS = [['gr', 'gg', 'gb'], ['fr', 'fg', 'fb'], ['wr', 'wg', 'wb']]
+function blendedAt (tx, tz, r, cat) {
+  const x0 = Math.max(0, tx - r)
+  const x1 = Math.min(MAP_SIZE - 1, tx + r)
+  const z0 = Math.max(0, tz - r)
+  const z1 = Math.min(MAP_SIZE - 1, tz + r)
+  const a = z0 * SAT_STRIDE + x0
+  const b = z0 * SAT_STRIDE + x1 + 1
+  const c = (z1 + 1) * SAT_STRIDE + x0
+  const d = (z1 + 1) * SAT_STRIDE + x1 + 1
+  const cnt = sat.cnt[d] + sat.cnt[a] - sat.cnt[b] - sat.cnt[c]
+  if (cnt < 1) return null
+  const keys = SAT_KEYS[cat] || SAT_KEYS[0]
+  return [0, 1, 2].map(ch => {
+    const sum = sat[keys[ch]][d] + sat[keys[ch]][a] - sat[keys[ch]][b] - sat[keys[ch]][c]
+    return Math.min(255, Math.max(0, Math.round(sum / cnt)))
+  })
+}
+
+function rebuildBlends () {
+  const THREE = globalThis.THREE
+  if (!THREE) return
+  ensureSat()
+  const { gr, gg, gb, fr, fg, fb, wr, wg, wb, cnt } = sat
+  gr.fill(0); gg.fill(0); gb.fill(0); fr.fill(0); fg.fill(0); fb.fill(0)
+  wr.fill(0); wg.fill(0); wb.fill(0); cnt.fill(0)
+
+  for (let z = 0; z < MAP_SIZE; z++) {
+    let rowGr = 0, rowGg = 0, rowGb = 0, rowFr = 0, rowFg = 0, rowFb = 0
+    let rowWr = 0, rowWg = 0, rowWb = 0, rowCnt = 0
+    const prevBase = z * SAT_STRIDE
+    const base = (z + 1) * SAT_STRIDE
+    for (let x = 0; x < MAP_SIZE; x++) {
+      const colors = colorsForBiomeId(biomeIdBuf[z * MAP_SIZE + x])
+      if (colors) {
+        rowGr += colors.grass[0]; rowGg += colors.grass[1]; rowGb += colors.grass[2]
+        rowFr += colors.foliage[0]; rowFg += colors.foliage[1]; rowFb += colors.foliage[2]
+        rowWr += colors.water[0]; rowWg += colors.water[1]; rowWb += colors.water[2]
+        rowCnt += 1
+      }
+      const idx = base + x + 1
+      gr[idx] = gr[prevBase + x + 1] + rowGr
+      gg[idx] = gg[prevBase + x + 1] + rowGg
+      gb[idx] = gb[prevBase + x + 1] + rowGb
+      fr[idx] = fr[prevBase + x + 1] + rowFr
+      fg[idx] = fg[prevBase + x + 1] + rowFg
+      fb[idx] = fb[prevBase + x + 1] + rowFb
+      wr[idx] = wr[prevBase + x + 1] + rowWr
+      wg[idx] = wg[prevBase + x + 1] + rowWg
+      wb[idx] = wb[prevBase + x + 1] + rowWb
+      cnt[idx] = cnt[prevBase + x + 1] + rowCnt
+    }
+  }
+
+  ensureTextures()
+  const r = RADIUS_OPTIONS[state.radiusIdx].blocks
+  const grassData = textures.grassTex.image.data
+  const foliageData = textures.foliageTex.image.data
+  for (let z = 0; z < MAP_SIZE; z++) {
+    for (let x = 0; x < MAP_SIZE; x++) {
+      const i = z * MAP_SIZE + x
+      const o = i * 4
+      if (biomeIdBuf[i] < 0) {
+        grassData[o + 3] = 0
+        foliageData[o + 3] = 0
+        continue
+      }
+      const g = blendedAt(x, z, r, 0) // cat 0 = grass
+      const f = blendedAt(x, z, r, 1) // cat 1 = foliage
+      if (g) { grassData[o] = g[0]; grassData[o + 1] = g[1]; grassData[o + 2] = g[2]; grassData[o + 3] = 255 } else { grassData[o + 3] = 0 }
+      if (f) { foliageData[o] = f[0]; foliageData[o + 1] = f[1]; foliageData[o + 2] = f[2]; foliageData[o + 3] = 255 } else { foliageData[o + 3] = 0 }
+    }
+  }
+  textures.grassTex.needsUpdate = true
+  textures.foliageTex.needsUpdate = true
+}
+
+// ---------------------------------------------------------------------------
+// Textures
+// ---------------------------------------------------------------------------
+let textures = null
+let categoryTex = null
+
+function ensureTextures () {
+  const THREE = globalThis.THREE
+  if (!THREE || textures) return
+  const makeTex = () => {
+    const data = new Uint8Array(MAP_SIZE * MAP_SIZE * 4)
+    const tex = new THREE.DataTexture(data, MAP_SIZE, MAP_SIZE, THREE.RGBAFormat, THREE.UnsignedByteType)
+    tex.minFilter = THREE.NearestFilter
+    tex.magFilter = THREE.NearestFilter
+    tex.wrapS = THREE.ClampToEdgeWrapping
+    tex.wrapT = THREE.ClampToEdgeWrapping
+    tex.needsUpdate = true
+    return tex
+  }
+  textures = { grassTex: makeTex(), foliageTex: makeTex() }
+}
+
+function packedSetOf (table) {
+  const set = new Set()
+  for (const [name, color] of Object.entries(table)) {
+    if (name === 'DEFAULT') continue
+    set.add(color)
+  }
+  return set
+}
+
+const GRASS_SET = packedSetOf(GRASS_TINTS)
+const FOLIAGE_SET = packedSetOf(FOLIAGE_TINTS)
+const WATER_SET = packedSetOf(WATER_TINTS)
+
+// Category per palette index: 0 = none/other, 1 = grass, 2 = foliage, 3 = water.
+function buildCategoryTexture (paletteTex) {
+  const THREE = globalThis.THREE
+  if (!THREE) return null
+  let src = null
+  try { src = paletteTex?.image?.data } catch {}
+  const data = new Uint8Array(256 * 4)
+  for (let i = 0; i < 256; i++) {
+    const r = Math.round((src?.[i * 4] ?? 1) * 255)
+    const g = Math.round((src?.[i * 4 + 1] ?? 1) * 255)
+    const b = Math.round((src?.[i * 4 + 2] ?? 1) * 255)
+    data[i * 4 + 3] = 255
+    if (r === 255 && g === 255 && b === 255) continue // index 0 = untinted
+    const packed = (r << 16) | (g << 8) | b
+    let cat = 0
+    if (GRASS_SET.has(packed)) cat = 1
+    else if (FOLIAGE_SET.has(packed)) cat = 2
+    else if (WATER_SET.has(packed)) cat = 3
+    data[i * 4] = cat
+  }
+  const tex = new THREE.DataTexture(data, 256, 1, THREE.RGBAFormat, THREE.UnsignedByteType)
+  tex.minFilter = THREE.NearestFilter
+  tex.magFilter = THREE.NearestFilter
+  tex.needsUpdate = true
+  return tex
+}
+
+// ---------------------------------------------------------------------------
+// Cube shader patch
+// ---------------------------------------------------------------------------
+const V_OUT_ANCHOR = 'flat out int v_tintIndex;'
+const V_POS_ANCHOR = /vec3 facePos = BASE\[faceId\] \+ u \* DU\[faceId\] \+ v \* DV\[faceId\];/
+const F_IN_ANCHOR = 'flat in int v_tintIndex;'
+const F_TINT_ANCHOR = /vec3 tint = texelFetch\(u_tintPalette, ivec2\(v_tintIndex, 0\), 0\)\.rgb;/
+
+const F_TINT_BLOCK = `vec3 tint;
+    {
+      vec3 evsOrig = texelFetch(u_tintPalette, ivec2(v_tintIndex, 0), 0).rgb;
+      tint = evsOrig;
+      if (u_evsEnabled > 0.5 && v_tintIndex != 0) {
+        float evsCat = texelFetch(u_evsCategories, ivec2(v_tintIndex, 0), 0).r * 255.0;
+        if (evsCat > 0.5) {
+          vec2 evsTexel = floor(v_evsWorldPos.xz - u_evsMapOrigin);
+          if (all(greaterThanEqual(evsTexel, vec2(0.0))) && all(lessThan(evsTexel, vec2(u_evsMapSize)))) {
+            ivec2 evsTc = ivec2(evsTexel);
+            vec4 evsB;
+            if (evsCat < 1.5) evsB = texelFetch(u_evsGrassMap, evsTc, 0);
+            else evsB = texelFetch(u_evsFoliageMap, evsTc, 0);
+            if (evsB.a > 0.5) tint = evsB.rgb;
+          }
         }
       }
-      for (const rec of state.pooled.values()) {
-        rec.needBlend = true
-        rec.expectedHash = -1
-        rec.pendingDesc = null
-        rec.queued = false
-      }
-      queue.length = 0
-      state.lastRadius = radius
-      resetCaches()
-    }
+    }`
 
-    const chunkMeshManager = renderer.chunkMeshManager
-    if (chunkMeshManager) {
-      collectBufferChanges(chunkMeshManager.globalLegacyBuffer)
-      collectBufferChanges(chunkMeshManager.globalLegacyBlendBuffer)
-    }
-    collectPooledChanges(renderer)
+let targetMaterial = null
+let origVertexShader = null
+let origFragmentShader = null
 
-    if ((cleanupCounter++ % 60) === 0) cleanupStale()
-
-    pumpQueue()
-  } catch (err) {
-    console.warn(LOG_PREFIX, 'ошибка тика:', err)
+function patchMaterial (mat) {
+  const v = mat.vertexShader || ''
+  const f = mat.fragmentShader || ''
+  if (!V_OUT_ANCHOR || !v.includes(V_OUT_ANCHOR) || !V_POS_ANCHOR.test(v) ||
+      !f.includes(F_IN_ANCHOR) || !F_TINT_ANCHOR.test(f)) {
+    console.warn('[biome-blend] cube shader anchors not found, grass/foliage blending unavailable (renderer version mismatch?)')
+    return false
   }
+  origVertexShader = v
+  origFragmentShader = f
+  mat.vertexShader = v
+      .replace(V_OUT_ANCHOR, V_OUT_ANCHOR + '\nout vec3 v_evsWorldPos;')
+      .replace(V_POS_ANCHOR,
+          'v_evsWorldPos = vec3(float(sX * 16 + int(lx)), float(sY * 16 + int(ly)), float(sZ * 16 + int(lz)));\n    vec3 facePos = BASE[faceId] + u * DU[faceId] + v * DV[faceId];')
+  mat.fragmentShader = f
+      .replace(F_IN_ANCHOR,
+          F_IN_ANCHOR + `
+in vec3 v_evsWorldPos;
+uniform sampler2D u_evsGrassMap;
+uniform sampler2D u_evsFoliageMap;
+uniform sampler2D u_evsCategories;
+uniform vec2 u_evsMapOrigin;
+uniform float u_evsMapSize;
+uniform float u_evsEnabled;`)
+      .replace(F_TINT_ANCHOR, F_TINT_BLOCK)
+
+  mat.uniforms.u_evsGrassMap = { value: textures.grassTex }
+  mat.uniforms.u_evsFoliageMap = { value: textures.foliageTex }
+  mat.uniforms.u_evsCategories = { value: categoryTex }
+  mat.uniforms.u_evsMapOrigin = { value: new (globalThis.THREE.Vector2)(mapOriginX, mapOriginZ) }
+  mat.uniforms.u_evsMapSize = { value: MAP_SIZE }
+  mat.uniforms.u_evsEnabled = { value: blendEnabled() ? 1 : 0 }
+  mat.needsUpdate = true
+  return true
 }
 
-// #endregion
-
-// #region запуск / остановка
-
-const shutdownTimer = () => {
-  if (state.scanTimer) {
-    clearInterval(state.scanTimer)
-    state.scanTimer = 0
-  }
-}
-
-const ensureBooted = (/** @type {any} */ renderer) => {
-  if (!renderer) renderer = /** @type {any} */ (globalThis).world
-  if (!renderer) return
-  if (state.renderer === renderer && state.scanTimer) return
-  shutdownTimer()
-  state.renderer = renderer
-  state.buffers.clear()
-  state.pooled.clear()
-  queue.length = 0
-  state.lastRadius = blendRadius()
-  state.warnedDataSource = false
-  resetCaches()
-  state.scanTimer = setInterval(tick, SCAN_INTERVAL_MS)
-}
-
-const attachActions = () => {
+function restoreMaterial () {
+  if (!targetMaterial) return
   try {
-    const loadedMods = /** @type {any} */ (globalThis).loadedMods
-    if (!loadedMods || !loadedMods[MOD_NAME]) return
-    const holder = loadedMods[MOD_NAME]
-    holder.cycleBlendRadius = () => {
-      const order = [1, 2, 3, 0] // 3x3 → 5x5 → 7x7 → 0
-      const current = blendRadius()
-      const next = order[(order.indexOf(current) + 1) % order.length]
-      const asString = next === 0 ? '0' : next + 'x' + next
-      const options = /** @type {any} */ (globalThis).options
-      if (options) options[KEY_RADIUS] = asString
-      console.info(LOG_PREFIX, 'blendRadius =', asString)
+    if (origVertexShader) targetMaterial.vertexShader = origVertexShader
+    if (origFragmentShader) targetMaterial.fragmentShader = origFragmentShader
+    for (const key of ['u_evsGrassMap', 'u_evsFoliageMap', 'u_evsCategories', 'u_evsMapOrigin', 'u_evsMapSize', 'u_evsEnabled']) {
+      delete targetMaterial.uniforms[key]
     }
-    holder.toggleEnabled = () => {
-      const options = /** @type {any} */ (globalThis).options
-      if (!options) return
-      options[KEY_ENABLED] = !isEnabled()
-      console.info(LOG_PREFIX, 'enabled =', options[KEY_ENABLED])
-    }
-  } catch { /* кнопки Actions не критичны */ }
+    targetMaterial.needsUpdate = true
+  } catch {}
+  targetMaterial = null
 }
 
-/**
- * Хук готовности мира. Клиент вызывает его как callModsMethod('worldReady', worldRenderer)
- * (graphicsBackendBase.ts, конец startWorld).
- */
-export const worldReady = (/** @type {any} */ world) => {
+function blendEnabled () {
+  return state.enabled && RADIUS_OPTIONS[state.radiusIdx].blocks > 0
+}
+
+function syncUniforms () {
+  const u = targetMaterial?.uniforms
+  if (!u?.u_evsEnabled) return
   try {
-    attachActions()
-    ensureBooted(world || /** @type {any} */ (globalThis).world)
-  } catch (err) {
-    console.warn(LOG_PREFIX, 'worldReady:', err)
+    u.u_evsMapOrigin.value.set(mapOriginX, mapOriginZ)
+    u.u_evsMapSize.value = MAP_SIZE
+    u.u_evsEnabled.value = blendEnabled() ? 1 : 0
+  } catch {}
+}
+
+function findCubeMaterial () {
+  const objs = worldRenderer?.sectionObjects
+  if (!objs) return null
+  for (const obj of Object.values(objs)) {
+    let found = null
+    try {
+      obj?.traverse?.(child => {
+        if (found) return
+        const mat = child?.material
+        const geom = child?.geometry
+        if (mat?.uniforms?.u_tintPalette && geom?.getAttribute?.('a_w0')) found = mat
+      })
+    } catch {}
+    if (found) return found
+  }
+  return null
+}
+
+function ensurePatched () {
+  if (!worldRenderer) return
+  const mat = findCubeMaterial()
+  if (!mat) return
+  if (targetMaterial === mat) { syncUniforms(); return }
+  restoreMaterial()
+  ensureTextures()
+  if (!categoryTex || !categoryTex.__forPalette || categoryTex.__forPalette !== mat.uniforms.u_tintPalette.value) {
+    categoryTex?.dispose?.()
+    categoryTex = buildCategoryTexture(mat.uniforms.u_tintPalette.value)
+    if (categoryTex) categoryTex.__forPalette = mat.uniforms.u_tintPalette.value
+  }
+  if (!categoryTex) return
+  if (patchMaterial(mat)) {
+    targetMaterial = mat
+    console.log('[biome-blend] cube shader patched, biome blending active')
   }
 }
 
-/**
- * Вызывается клиентом при выключении мода (clientMods.ts → threeJsBackendModule.deactivate()).
- */
+// ---------------------------------------------------------------------------
+// Legacy vertex-colored geometry (water / non-shader-cubes fallback)
+// ---------------------------------------------------------------------------
+const legacyTracked = new Map() // geometry uuid -> version signature
+
+function classifyVertex (r8, g8, b8, colors) {
+  // Vertex colors are biomeColor * sideMultiplier. Find the category whose
+  // biome color fits with a consistent multiplier (0.15..1.1).
+  let best = null
+  let bestResidual = Infinity
+  for (const [cat, col] of [['grass', colors.grass], ['foliage', colors.foliage], ['water', colors.water]]) {
+    const refR = col[0] / 255, refG = col[1] / 255, refB = col[2] / 255
+    if (refR < 0.08) continue
+    const m = r8 / refR
+    if (m < 0.15 || m > 1.1) continue
+    const resid = Math.abs(g8 - refG * m) + Math.abs(b8 - refB * m)
+    if (resid < bestResidual) { bestResidual = resid; best = { cat, m } }
+  }
+  return bestResidual < 0.09 ? best : null
+}
+
+function recolorLegacyGeometry (geometry, sectionObj) {
+  const colAttr = geometry.getAttribute('color')
+  const posAttr = geometry.getAttribute('position')
+  if (!colAttr?.array || !posAttr?.array) return
+  if (!blendEnabled()) return // keep original colors when disabled
+  const itemSize = colAttr.itemSize || 3
+  const r = RADIUS_OPTIONS[state.radiusIdx].blocks
+  const wx0 = sectionObj.worldX, wz0 = sectionObj.worldZ
+  if (!Number.isFinite(wx0) || !Number.isFinite(wz0)) return
+  const arr = colAttr.array
+  const pos = posAttr.array
+  const n = colAttr.count
+  let changed = 0
+  for (let i = 0; i < n; i++) {
+    const lx = pos[i * 3], lz = pos[i * 3 + 2]
+    const wx = wx0 + lx + 8
+    const wz = wz0 + lz + 8
+    const tx = Math.floor(wx) - mapOriginX
+    const tz = Math.floor(wz) - mapOriginZ
+    if (tx < 0 || tz < 0 || tx >= MAP_SIZE || tz >= MAP_SIZE) continue
+    const centerBiome = biomeIdBuf[tz * MAP_SIZE + tx]
+    if (centerBiome < 0) continue
+    const colors = colorsForBiomeId(centerBiome)
+    if (!colors) continue
+    const r8 = arr[i * itemSize], g8 = arr[i * itemSize + 1], b8 = arr[i * itemSize + 2]
+    const match = classifyVertex(r8, g8, b8, colors)
+    if (!match) continue
+    const catIdx = { grass: 0, foliage: 1, water: 2 }[match.cat]
+    const blended = blendedAt(tx, tz, r, catIdx)
+    if (!blended) continue
+    const ref = colors[match.cat]
+    // preserve the baked side/ao multiplier: new = blended * (orig / ref)
+    const mr = ref[0] > 8 ? r8 * 255 / ref[0] : 1
+    const mg = ref[1] > 8 ? g8 * 255 / ref[1] : 1
+    const mb = ref[2] > 8 ? b8 * 255 / ref[2] : 1
+    arr[i * itemSize] = blended[0] / 255 * mr
+    arr[i * itemSize + 1] = blended[1] / 255 * mg
+    arr[i * itemSize + 2] = blended[2] / 255 * mb
+    changed++
+  }
+  if (changed) colAttr.needsUpdate = true
+}
+
+function recolorLegacyMeshes () {
+  const objs = worldRenderer?.sectionObjects
+  if (!objs) return
+  for (const obj of Object.values(objs)) {
+    if (!obj || !Number.isFinite(obj.worldX)) continue
+    try {
+      obj.traverse?.(child => {
+        const geometry = child?.geometry
+        if (!geometry?.getAttribute) return
+        if (geometry.getAttribute('a_w0')) return // shader-cubes path
+        const colAttr = geometry.getAttribute('color')
+        const posAttr = geometry.getAttribute('position')
+        if (!colAttr || !posAttr) return
+        const sig = colAttr.version + ':' + posAttr.version + ':' + colAttr.count
+        if (legacyTracked.get(geometry.uuid) === sig) return
+        legacyTracked.set(geometry.uuid, sig)
+        recolorLegacyGeometry(geometry, obj)
+      })
+    } catch {}
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Status overlay
+// ---------------------------------------------------------------------------
+let overlayEl = null
+let overlayHideTimer = null
+
+function showOverlay (text) {
+  try {
+    if (!overlayEl || !overlayEl.isConnected) {
+      overlayEl = document.createElement('div')
+      overlayEl.id = 'evs-biome-blend-status'
+      overlayEl.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:99999;' +
+          'background:rgba(0,0,0,0.55);color:#fff;font:14px monospace;padding:4px 10px;border-radius:4px;' +
+          'pointer-events:none;transition:opacity .3s;opacity:0;text-shadow:1px 1px 0 #000;'
+      document.body?.appendChild(overlayEl)
+    }
+    overlayEl.textContent = text
+    overlayEl.style.opacity = '1'
+    clearTimeout(overlayHideTimer)
+    overlayHideTimer = setTimeout(() => { if (overlayEl) overlayEl.style.opacity = '0' }, 2200)
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// User actions (rendered by the Mods page: mod -> Actions)
+// ---------------------------------------------------------------------------
+function statusText () {
+  const label = RADIUS_OPTIONS[state.radiusIdx].label
+  return `Biome Blend: ${state.enabled ? (RADIUS_OPTIONS[state.radiusIdx].blocks === 0 ? 'OFF (radius 0)' : 'ON, ' + label) : 'disabled'}`
+}
+
+function attachActions () {
+  const entry = globalThis.loadedMods?.[MOD_NAME]
+  if (!entry) return false
+  entry.toggleBlend = () => {
+    state.enabled = !state.enabled
+    saveState()
+    mapDirty = true
+    showOverlay(statusText())
+    console.log('[biome-blend]', statusText())
+  }
+  entry.cycleRadius = () => {
+    state.radiusIdx = (state.radiusIdx + 1) % RADIUS_OPTIONS.length
+    saveState()
+    mapDirty = true
+    showOverlay(statusText())
+    console.log('[biome-blend]', statusText())
+  }
+  entry.blendStatus = () => statusText()
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// World wiring
+// ---------------------------------------------------------------------------
+let worldRenderer = null
+let loopTimer = null
+let attachTimer = null
+let chunkLoadHook = null
+let disposed = false
+
+function setWorld (world) {
+  if (disposed || !world) return
+  worldRenderer = world
+  startLoop()
+}
+
+function tick () {
+  try {
+    if (disposed) return
+    if (!worldRenderer && globalThis.world) setWorld(globalThis.world)
+    if (!worldRenderer) return
+    ensurePatched()
+    if (!blendEnabled()) {
+      if (targetMaterial) syncUniforms()
+      return
+    }
+    ensureMapAnchor()
+    const painted = paintChunks(10)
+    if (painted > 0 || mapDirty) {
+      rebuildBlends()
+      mapDirty = false
+    }
+    syncUniforms()
+    recolorLegacyMeshes()
+  } catch (e) {
+    console.warn('[biome-blend] tick error:', e?.message || e)
+  }
+}
+
+function startLoop () {
+  if (loopTimer || disposed) return
+  loopTimer = setInterval(tick, 300)
+  tick()
+}
+
+function hookChunkEvents () {
+  try {
+    const world = getBot()?.world
+    if (!world?.on || world.__evsBiomeBlendHook) return
+    world.__evsBiomeBlendHook = true
+    chunkLoadHook = (cx, cz) => {
+      if (Number.isFinite(cx) && Number.isFinite(cz)) clearChunkRegion(cx, cz)
+      else mapDirty = true
+    }
+    world.on('chunkColumnUnload', chunkLoadHook)
+  } catch {}
+}
+
+function cleanup () {
+  disposed = true
+  if (loopTimer) { clearInterval(loopTimer); loopTimer = null }
+  if (attachTimer) { clearInterval(attachTimer); attachTimer = null }
+  try {
+    const world = getBot()?.world
+    if (world && chunkLoadHook) {
+      world.off?.('chunkColumnUnload', chunkLoadHook)
+      world.__evsBiomeBlendHook = false
+    }
+  } catch {}
+  restoreMaterial()
+  try {
+    textures?.grassTex?.dispose?.()
+    textures?.foliageTex?.dispose?.()
+    categoryTex?.dispose?.()
+  } catch {}
+  textures = null
+  categoryTex = null
+  legacyTracked.clear()
+  paintedChunks.clear()
+  biomeIdBuf.fill(-1)
+  worldRenderer = null
+}
+
+// ---------------------------------------------------------------------------
+// Mod hooks (called by minecraft-renderer callModsMethod)
+// ---------------------------------------------------------------------------
+export default (backend) => {
+  loadState()
+  disposed = false
+  hookChunkEvents()
+  if (globalThis.world) setWorld(globalThis.world)
+  if (!attachTimer) {
+    attachTimer = setInterval(() => {
+      if (attachActions() && attachTimer) { clearInterval(attachTimer); attachTimer = null }
+    }, 800)
+  }
+}
+
+export const worldReady = (world) => {
+  loadState()
+  disposed = false
+  hookChunkEvents()
+  setWorld(world)
+}
+
+export const menuBackgroundReady = () => {
+  // nothing to blend in the menu panorama
+}
+
 export const deactivate = () => {
-  try {
-    shutdownTimer()
-    restoreAll()
-    state.renderer = null
-    state.buffers.clear()
-    state.pooled.clear()
-    queue.length = 0
-    resetCaches()
-    const loadedMods = /** @type {any} */ (globalThis).loadedMods
-    if (loadedMods && loadedMods[MOD_NAME]) {
-      delete loadedMods[MOD_NAME].cycleBlendRadius
-      delete loadedMods[MOD_NAME].toggleEnabled
-    }
-  } catch (err) {
-    console.warn(LOG_PREFIX, 'deactivate:', err)
-  }
+  cleanup()
+  console.log('[biome-blend] deactivated')
 }
 
-/**
- * Экспорт default: клиент вызывает его при инициализации рендерера
- * (callModsMethod('default', backend)) — здесь подключаются кнопки Actions
- * и подхватывается мир, если мод установили уже после входа.
- */
-export default (/** @type {any} */ _backend) => {
-  try {
-    attachActions()
-    ensureBooted(/** @type {any} */ (globalThis).world)
-  } catch (err) {
-    console.warn(LOG_PREFIX, 'default:', err)
-  }
+// debug/testing hooks (harmless in production)
+export const __debug = {
+  resolveTints,
+  colorsForBiomeId,
+  paintChunks,
+  rebuildBlends,
+  blendedAt,
+  biomeIdBuf,
+  get mapOriginX () { return mapOriginX },
+  set mapOriginX (v) { mapOriginX = v },
+  get mapOriginZ () { return mapOriginZ },
+  set mapOriginZ (v) { mapOriginZ = v },
+  get textures () { return textures },
+  get sat () { return sat },
+  state,
+  MAP_SIZE,
+  RADIUS_OPTIONS,
+  buildCategoryTexture,
+  classifyVertex,
+  ensureSat,
+  get paintedChunks () { return paintedChunks }
 }
-
-// Мгновенный старт при установке мода в уже запущенный мир (import в activateMod).
-if (/** @type {any} */ (globalThis).world) {
-  attachActions()
-  ensureBooted(/** @type {any} */ (globalThis).world)
-}
-
-// #endregion

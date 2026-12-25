@@ -7,35 +7,15 @@
       "description": "Connected textures for glass, stained glass, panes, bookshelves and sandstone"
     },
     {
-      "evs.biome-blend": {
-        "name": "evs.biome-blend",
-        "version": "0.1.1",
-        "threeJsBackend": true,
-        "description": "Biome Blend: плавное смешивание цветов воды, травы, высокой травы, папоротников, лиан и листвы на границах биомов (как в ванильном Minecraft / Sodium). Настройки: включение/выключение, радиус 0 / 3x3 / 5x5 / 7x7 (по умолчанию 5x5).",
-        "author": "evs",
-        "settings": {
-          "enabled": {
-            "type": "toggle",
-            "default": true,
-            "label": "Включён"
-          },
-          "blendRadius": {
-            "type": "choice",
-            "values": ["0", "3x3", "5x5", "7x7"],
-            "default": "5x5",
-            "label": "Радиус блендинга"
-          }
-        },
-        "actionsMain": {
-          "cycleBlendRadius": {
-            "label": "Радиус: 3x3 → 5x5 → 7x7 → 0"
-          },
-          "toggleEnabled": {
-            "label": "Включить/выключить блендинг"
-          }
-        }
-      }
-    }
+      "name": "evs.biome-blend",
+      "version": "0.1.0",
+      "threeJsBackend": true,
+      "description": "Biome Blend: smooth grass/foliage/water color transitions at biome borders (like vanilla Minecraft). Settings via mod Actions: toggleBlend, cycleRadius (0 / 3x3 / 5x5 / 7x7, default 5x5).",
+      "actionsMain": {
+        "toggleBlend": { "label": "Toggle Biome Blend" },
+        "cycleRadius": { "label": "Cycle blend radius" },
+        "blendStatus": { "label": "Show blend status" }
+      }}
 
   ]
 }
