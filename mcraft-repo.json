@@ -8,9 +8,9 @@
     },
     {
       "name": "evs.continuity",
-      "version": "0.3.2",
+      "version": "0.4.0",
       "threeJsBackend": true,
-      "description": "Real connected textures with neighbour checking: glass, stained glass, bookshelves, sandstone"
+      "description": "Full 47-tile CTM (OptiFine scheme): glass, stained glass, sandstone; horizontal CTM for bookshelves"
     },
     {
       "name": "evs.biome-blend",
