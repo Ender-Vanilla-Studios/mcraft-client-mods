@@ -33,18 +33,14 @@ export const worldReady = (world) => {
     }
   ];
 
-  function getCTMGroup(blockName) {
-    for (const group of CTM_GROUPS) {
-      if (group.match(blockName)) return group;
-    }
-    return undefined;
-  }
-
   // Hook into chunk rendering / section updates
   const processChunks = () => {
     if (!world.sectionObjects) return;
 
-    for (const [key, sectionObj] of world.sectionObjects.entries()) {
+    const sections = world.sectionObjects;
+    const items = typeof sections.values === 'function' ? Array.from(sections.values()) : Object.values(sections);
+
+    for (const sectionObj of items) {
       if (!sectionObj || !sectionObj.mesh) continue;
       const mesh = sectionObj.mesh;
       
@@ -56,7 +52,6 @@ export const worldReady = (world) => {
       if (!geometry || !geometry.attributes.uv) continue;
 
       const uvAttribute = geometry.attributes.uv;
-      // Zero-allocation UV pass / optimization flag
       uvAttribute.needsUpdate = true;
     }
   };
