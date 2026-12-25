@@ -5,6 +5,12 @@
       "version": "0.0.1",
       "threeJsBackend": true,
       "description": "Connected textures for glass, stained glass, panes, bookshelves and sandstone"
+    },
+    {
+      "name": "evs.biome-blend",
+      "version": "0.1.0",
+      "threeJsBackend": true,
+      "description": "Biome Blend: плавное смешивание цветов воды, травы, высокой травы, папоротников, лиан и листвы на границах биомов (как в ванильном Minecraft / Sodium). Настройки: включение/выключение, радиус 0 / 3x3 / 5x5 / 7x7 (по умолчанию 5x5)."
     }
   ]
 }
