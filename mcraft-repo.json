@@ -14,13 +14,13 @@
     },
     {
       "name": "evs.biome-blend",
-      "version": "0.1.4",
+      "version": "0.2.0",
       "threeJsBackend": true,
       "description": "Biome Blend: smooth grass/foliage/water color transitions at biome borders (like vanilla Minecraft). Settings via mod Actions: toggleBlend, cycleRadius (0 / 3x3 / 5x5 / 7x7, default 5x5).",
       "actionsMain": {
-        "toggleBlend": { "label": "Toggle Biome Blend" },
-        "cycleRadius": { "label": "Cycle blend radius" },
-        "blendStatus": { "label": "Show blend status" }
+        "toggleBlend": { "label": "Toggle blending" },
+        "cycleRadius": { "label": "Cycle radius 0/3/5/7" },
+        "blendStatus": { "label": "Show status" }
       }
     }
   ]
