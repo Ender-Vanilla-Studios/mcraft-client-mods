@@ -1,0 +1,11 @@
+{
+  "packages": [
+    {
+      "name": "mirik9724.continuity-ctm",
+      "version": "0.0.1",
+      "threeJsBackend": true,
+      "scriptMainUnstable": true,
+      "description": "Connected textures for glass, bookshelves and sandstone"
+    }
+  ]
+}
