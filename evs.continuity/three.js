@@ -5,6 +5,7 @@
  *
  * Format: mcraft-client-mods (https://github.com/zardoy/mcraft-client-mods) — threeJsBackend mod.
  *
+ * v0.3.2 — fix putImageData: the browser canvas requires real ImageData instances, the variant painters returned plain pixel objects (tests passed only because the test fake accepted them). Also caps patch retry attempts so one failing patch cannot spam the console every frame.
  * v0.3.1 — fix atlas texture resolution: the live client's blocksAtlasJson uses plain texture
  * names without the `block/` prefix (mc-assets worldBlockProvider.ts strips `block/`/`blocks/`
  * before querying), so the v0.3.0 `block/<name>` lookups found no families and CTM stayed
@@ -298,6 +299,15 @@ const TAG = '[Continuity-CTM]'
  * @param {number} width
  * @param {number} height
  */
+/**
+ * The browser's ctx.putImageData rejects plain {data,width,height} pixel objects — it requires a
+ * real ImageData instance. Converts pixel objects for canvas writes; passes through unchanged in
+ * environments without the ImageData global (tests use their own compatible fake).
+ */
+const asImageData = pixels => (typeof ImageData === 'function'
+  ? new ImageData(pixels.data, pixels.width, pixels.height)
+  : pixels)
+
 const createCanvas = (width, height) => {
   if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(width, height)
   const canvas = document.createElement('canvas')
@@ -436,7 +446,7 @@ const patchAtlas = (resources, config = CONFIG) => {
       for (let mask = 0; mask <= EDGE_ALL; mask++) {
         const slot = family.slots[mask]
         const { x, y } = tileRect(slot)
-        ctx.putImageData(/** @type {any} */ (generateFrameVariant(original, mask)), x, y)
+        ctx.putImageData(asImageData(generateFrameVariant(original, mask)), x, y)
         tileIndexToFamily.set(slot, family.id)
         tileIndexToBase.set(slot, family.baseIndex)
       }
@@ -445,7 +455,7 @@ const patchAtlas = (resources, config = CONFIG) => {
       const bandTile = { data: new Uint8ClampedArray(original.data), width: original.width, height: original.height }
       if (stretchVerticalBand(bandTile, family.band[0], family.band[1])) {
         const { x, y } = tileRect(slot)
-        ctx.putImageData(/** @type {any} */ (bandTile), x, y)
+        ctx.putImageData(asImageData(bandTile), x, y)
         tileIndexToFamily.set(slot, family.id)
         tileIndexToBase.set(slot, family.baseIndex)
       } else {
@@ -768,7 +778,20 @@ const applyAtlasPatch = () => {
     state.atlasPatchedFor = texture
     return
   }
-  const patch = patchAtlas(resources)
+  let patch = null
+  try {
+    patch = patchAtlas(resources)
+  } catch (err) {
+    // an unexpected patch error repeats every frame while the sync retries — cap the attempts
+    state.patchFailCount = (state.patchFailCount ?? 0) + 1
+    if (state.patchFailCount <= 3) console.error(`${TAG} atlas patch failed (attempt ${state.patchFailCount}):`, err)
+    if (state.patchFailCount === 4) {
+      console.error(`${TAG} atlas patch keeps failing — CTM disabled for this texture`)
+      state.atlasPatchedFor = texture
+    }
+    return
+  }
+  state.patchFailCount = 0
   if (!patch) return // transient (json/image not ready) — retried on the next frame
   if (patch.error) {
     // permanent for this texture — mark it patched to stop the per-frame retry
