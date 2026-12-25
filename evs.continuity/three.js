@@ -1,21 +1,33 @@
 //@ts-check
 // Continuity-CTM Mod for minecraft-web-client (threeJsBackend)
-// Comprehensive inspection of world and renderer APIs.
+// Detailed inspection of world.sectionObjects and resourcesManager.
 
 export const worldReady = (world) => {
   console.log('[Continuity-CTM] worldReady hook triggered');
   if (!world) return;
 
-  console.log('[Continuity-CTM] world keys:', Object.keys(world));
-  if (world.renderer) console.log('[Continuity-CTM] renderer keys:', Object.keys(world.renderer));
-  if (world.scene) console.log('[Continuity-CTM] scene children count:', world.scene.children?.length);
-  
-  // Try to inspect methods on world
-  const proto = Object.getPrototypeOf(world);
-  console.log('[Continuity-CTM] world prototype methods:', Object.getOwnPropertyNames(proto));
+  try {
+    const so = typeof world.sectionObjects === 'function' ? world.sectionObjects() : world.sectionObjects;
+    console.log('[Continuity-CTM] sectionObjects value:', so);
+    if (so) {
+      if (so instanceof Map) {
+        console.log('[Continuity-CTM] sectionObjects is Map, size:', so.size);
+      } else {
+        console.log('[Continuity-CTM] sectionObjects keys:', Object.keys(so));
+      }
+    }
+  } catch (e) {
+    console.error('[Continuity-CTM] sectionObjects inspect error:', e);
+  }
 
-  if (typeof world.getBlock === 'function') {
-    console.log('[Continuity-CTM] world.getBlock exists!');
+  // Also inspect resourcesManager for atlas / textures
+  try {
+    if (world.resourcesManager) {
+      const rm = world.resourcesManager;
+      console.log('[Continuity-CTM] resourcesManager keys:', Object.keys(rm));
+    }
+  } catch (e) {
+    console.error('[Continuity-CTM] resourcesManager inspect error:', e);
   }
 };
 
