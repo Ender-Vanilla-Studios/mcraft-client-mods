@@ -1,7 +1,0 @@
-{
-  "name": "continuity-ctm",
-  "version": "1.0.0",
-  "description": "Optimized Connected Textures (Continuity CTM) mod for Minecraft Web Client",
-  "type": "module",
-  "main": "src/index.ts"
-}
