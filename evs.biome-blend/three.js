@@ -20,13 +20,20 @@
 //  - fixed tints (birch/spruce leaves, lily pad) and redstone never match the
 //    blendable categories and keep their original colors.
 //
-// Settings (Mods page -> select the mod -> "Actions"):
-//  - toggleBlend    — enable/disable blending
-//  - cycleRadius    — 0 -> 3x3 -> 5x5 -> 7x5 -> 7x7 -> 0 (default 5x5)
-// The choice is persisted in localStorage.
+// Settings (v0.2.0 — now in the game's options registry, no reload needed):
+//  - Options screen -> Advanced tab -> Developer section -> "All Settings" ->
+//    "Show..." -> search "biome-blend":
+//      "Enabled" — toggle blending on/off (boolean, click to flip)
+//      "Radius"  — 0 / 3 / 5 / 7 = the NxN column window (default 5)
+//    Changes apply live (~0.4 s) and are persisted by the client itself.
+//  - Alternatively the Mods page -> select the mod -> "Actions" buttons
+//    (visible when the repo entry declares actionsMain):
+//      toggleBlend  — enable/disable blending
+//      cycleRadius  — 0 -> 3x3 -> 5x5 -> 7x7 -> 0 (default 5x5)
+//      blendStatus  — print the current state
 
 const MOD_NAME = 'evs.biome-blend'
-const STORAGE_KEY = 'evs.biome-blend.state'
+const STORAGE_KEY = 'evs.biome-blend.state' // pre-0.2.0 backup, only used for migration
 const MAP_SIZE = 512 // 1 texel = 1 block column, region = 512x512 blocks around the player
 
 // --- Biome tint colors (vanilla colormaps) ---
@@ -258,26 +265,98 @@ const RADIUS_OPTIONS = [
   { label: '7x7', blocks: 3 }
 ]
 
+// Window sizes as stored in the settings registry (parallel to RADIUS_OPTIONS):
+// "Radius" = 0 / 3 / 5 / 7, same numbers as the NxN labels.
+const RADIUS_VALUES = [0, 3, 5, 7]
+
 // ---------------------------------------------------------------------------
-// State
+// State & settings
 // ---------------------------------------------------------------------------
+// The settings live in the game's global options registry (window.options) so
+// they show up in Options -> Advanced -> Developer -> "All Settings" -> "Show..."
+// and are persisted by the client itself. `state` is the in-memory mirror used
+// by the render loop; localStorage is only a migration source / backup.
 let state = { enabled: true, radiusIdx: 2 } // default: enabled, 5x5
 
+const OPT_ENABLED = `mod-${MOD_NAME}-enabled`
+const OPT_RADIUS = `mod-${MOD_NAME}-radius`
+
+function optsAvailable () {
+  return typeof window !== 'undefined' && !!window.options
+}
+
+function syncStateFromOptions () {
+  if (!optsAvailable()) return
+  const opts = window.options
+  if (typeof opts[OPT_ENABLED] === 'boolean') state.enabled = opts[OPT_ENABLED]
+  const value = Number(opts[OPT_RADIUS])
+  const idx = RADIUS_VALUES.indexOf(value)
+  if (idx >= 0) {
+    state.radiusIdx = idx
+  } else if (Number.isFinite(value)) {
+    // heal a manually mistyped value back to the current valid one
+    opts[OPT_RADIUS] = RADIUS_VALUES[state.radiusIdx] ?? 5
+  }
+}
+
 function loadState () {
-  try {
-    const raw = globalThis.localStorage?.getItem(STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (typeof parsed.enabled === 'boolean') state.enabled = parsed.enabled
-      if (Number.isInteger(parsed.radiusIdx) && parsed.radiusIdx >= 0 && parsed.radiusIdx < RADIUS_OPTIONS.length) {
-        state.radiusIdx = parsed.radiusIdx
-      }
+  // First run of 0.2.0: migrate the pre-0.2.0 localStorage backup, then defaults.
+  if (optsAvailable()) {
+    const opts = window.options
+    if (opts[OPT_ENABLED] === undefined || opts[OPT_RADIUS] === undefined) {
+      try {
+        const raw = globalThis.localStorage?.getItem(STORAGE_KEY)
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          if (opts[OPT_ENABLED] === undefined && typeof parsed.enabled === 'boolean') {
+            opts[OPT_ENABLED] = parsed.enabled
+          }
+          if (opts[OPT_RADIUS] === undefined && Number.isInteger(parsed.radiusIdx)) {
+            const value = RADIUS_VALUES[parsed.radiusIdx]
+            if (value !== undefined) opts[OPT_RADIUS] = value
+          }
+        }
+      } catch {}
     }
-  } catch {}
+    if (opts[OPT_ENABLED] === undefined) opts[OPT_ENABLED] = true
+    if (opts[OPT_RADIUS] === undefined) opts[OPT_RADIUS] = 5
+  }
+  syncStateFromOptions()
 }
 
 function saveState () {
   try { globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(state)) } catch {}
+}
+
+// Polls the options registry so edits made in "All Settings" apply live:
+// a radius change just marks the blended colormaps dirty (they are rebuilt on
+// the next tick), enable/disable flips the shader uniforms. No reload needed.
+let settingsPollTimer = null
+let lastSettingsSig = ''
+
+function settingsSig () {
+  if (!optsAvailable()) return 'unavailable'
+  return `${window.options[OPT_ENABLED] === false ? 'off' : 'on'}|${Number(window.options[OPT_RADIUS])}`
+}
+
+function startSettingsPolling () {
+  if (settingsPollTimer || !optsAvailable()) return
+  lastSettingsSig = settingsSig()
+  settingsPollTimer = setInterval(() => {
+    try {
+      const sig = settingsSig()
+      if (sig === lastSettingsSig) return
+      lastSettingsSig = sig
+      syncStateFromOptions()
+      mapDirty = true
+      showOverlay(statusText())
+      console.log('[biome-blend] settings changed ->', statusText())
+    } catch {}
+  }, 400)
+}
+
+function stopSettingsPolling () {
+  if (settingsPollTimer) { clearInterval(settingsPollTimer); settingsPollTimer = null }
 }
 
 function getBot () { return globalThis.bot }
@@ -329,7 +408,7 @@ const paintedChunks = new Set()
 let mapDirty = true
 
 const SAT_STRIDE = MAP_SIZE + 1
-let sat = null // summed-area tables: {gr, gg, gb, fr, fg, fb, cnt}
+let sat = null // summed-area tables: {gr, gg, gb, fr, fg, fb, wr, wg, wb, cnt}
 
 function ensureMapAnchor () {
   const p = playerPos()
@@ -997,6 +1076,7 @@ function attachActions () {
   if (!entry) return false
   entry.toggleBlend = () => {
     state.enabled = !state.enabled
+    if (optsAvailable()) window.options[OPT_ENABLED] = state.enabled
     saveState()
     mapDirty = true
     showOverlay(statusText())
@@ -1004,6 +1084,7 @@ function attachActions () {
   }
   entry.cycleRadius = () => {
     state.radiusIdx = (state.radiusIdx + 1) % RADIUS_OPTIONS.length
+    if (optsAvailable()) window.options[OPT_RADIUS] = RADIUS_VALUES[state.radiusIdx] ?? 5
     saveState()
     mapDirty = true
     showOverlay(statusText())
@@ -1045,7 +1126,7 @@ function tick () {
       syncLegacyUniforms()
       if (!diagLogged && worldTicks >= 40) {
         diagLogged = true
-        console.log('[biome-blend] blending is off (disabled or radius 0) — use mod Actions to enable')
+        console.log('[biome-blend] blending is off (disabled or radius 0) — change it in Options -> Advanced -> All Settings (search "biome-blend") or via mod Actions')
       }
       return
     }
@@ -1091,6 +1172,7 @@ function hookChunkEvents () {
 
 function cleanup () {
   disposed = true
+  stopSettingsPolling()
   if (loopTimer) { clearInterval(loopTimer); loopTimer = null }
   if (attachTimer) { clearInterval(attachTimer); attachTimer = null }
   try {
@@ -1123,10 +1205,11 @@ function cleanup () {
 // ---------------------------------------------------------------------------
 export default (backend) => {
   loadState()
+  startSettingsPolling()
   disposed = false
   hookChunkEvents()
   if (globalThis.world) setWorld(globalThis.world)
-  console.log('[biome-blend] three.js backend loaded (v0.1.1)')
+  console.log('[biome-blend] three.js backend loaded (v0.2.0)')
   if (!attachTimer) {
     attachTimer = setInterval(() => {
       if (attachActions() && attachTimer) { clearInterval(attachTimer); attachTimer = null }
@@ -1136,6 +1219,7 @@ export default (backend) => {
 
 export const worldReady = (world) => {
   loadState()
+  startSettingsPolling()
   disposed = false
   hookChunkEvents()
   setWorld(world)
@@ -1168,6 +1252,10 @@ export const __debug = {
   state,
   MAP_SIZE,
   RADIUS_OPTIONS,
+  RADIUS_VALUES,
+  settings: { OPT_ENABLED, OPT_RADIUS },
+  loadState,
+  syncStateFromOptions,
   buildCategoryTexture,
   debugPatchCubeShaders,
   debugPatchLegacyShaders,
@@ -1175,3 +1263,4 @@ export const __debug = {
   get legacyPatched () { return legacyPatched },
   get paintedChunks () { return paintedChunks }
 }
+
