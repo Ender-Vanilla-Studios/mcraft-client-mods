@@ -1,33 +1,21 @@
 //@ts-check
 // Continuity-CTM Mod for minecraft-web-client (threeJsBackend)
-// Detailed inspection of world.sectionObjects and resourcesManager.
+// Inspecting sourceBlocksAtlases in resourcesManager to patch atlas textures directly.
 
 export const worldReady = (world) => {
   console.log('[Continuity-CTM] worldReady hook triggered');
-  if (!world) return;
+  if (!world || !world.resourcesManager) return;
 
+  const rm = world.resourcesManager;
   try {
-    const so = typeof world.sectionObjects === 'function' ? world.sectionObjects() : world.sectionObjects;
-    console.log('[Continuity-CTM] sectionObjects value:', so);
-    if (so) {
-      if (so instanceof Map) {
-        console.log('[Continuity-CTM] sectionObjects is Map, size:', so.size);
-      } else {
-        console.log('[Continuity-CTM] sectionObjects keys:', Object.keys(so));
+    console.log('[Continuity-CTM] sourceBlocksAtlases:', rm.sourceBlocksAtlases);
+    if (rm.sourceBlocksAtlases) {
+      for (const [k, v] of Object.entries(rm.sourceBlocksAtlases)) {
+        console.log('[Continuity-CTM] atlas key:', k, v);
       }
     }
   } catch (e) {
-    console.error('[Continuity-CTM] sectionObjects inspect error:', e);
-  }
-
-  // Also inspect resourcesManager for atlas / textures
-  try {
-    if (world.resourcesManager) {
-      const rm = world.resourcesManager;
-      console.log('[Continuity-CTM] resourcesManager keys:', Object.keys(rm));
-    }
-  } catch (e) {
-    console.error('[Continuity-CTM] resourcesManager inspect error:', e);
+    console.error('[Continuity-CTM] sourceBlocksAtlases inspect error:', e);
   }
 };
 
