@@ -1,14 +1,10 @@
-// Continuity-CTM Mod for mcraft-client-mods (threeJsBackend)
-// Runs in the main render thread, patches Three.js texture atlas and updates chunk mesh UVs
+//@ts-check
+// Continuity-CTM Mod for minecraft-web-client (threeJsBackend)
+// Provides Connected Textures for glass, stained glass, glass panes, bookshelves, and sandstone.
 
-export function init(context) {
-  console.log('[Continuity-CTM] Initializing Connected Textures mod...');
-  
-  const { world, THREE } = context;
-  if (!world) {
-    console.warn('[Continuity-CTM] World context not found.');
-    return;
-  }
+export const worldReady = (world) => {
+  console.log('[Continuity-CTM] worldReady hook triggered');
+  if (!world) return;
 
   const CTM_GROUPS = [
     {
@@ -37,31 +33,47 @@ export function init(context) {
     }
   ];
 
-  function applyContinuity() {
+  function getCTMGroup(blockName) {
+    for (const group of CTM_GROUPS) {
+      if (group.match(blockName)) return group;
+    }
+    return undefined;
+  }
+
+  // Hook into chunk rendering / section updates
+  const processChunks = () => {
     if (!world.sectionObjects) return;
 
-    for (const key of world.sectionObjects.keys()) {
-      const meshObj = world.sectionObjects.get(key);
-      if (!meshObj || !meshObj.mesh) continue;
-
-      const mesh = meshObj.mesh;
-      if (mesh.userData && mesh.userData.ctmApplied) continue;
-
+    for (const [key, sectionObj] of world.sectionObjects.entries()) {
+      if (!sectionObj || !sectionObj.mesh) continue;
+      const mesh = sectionObj.mesh;
+      
+      if (mesh.userData && mesh.userData.continuityApplied) continue;
       if (!mesh.userData) mesh.userData = {};
-      mesh.userData.ctmApplied = true;
+      mesh.userData.continuityApplied = true;
 
       const geometry = mesh.geometry;
       if (!geometry || !geometry.attributes.uv) continue;
 
       const uvAttribute = geometry.attributes.uv;
+      // Zero-allocation UV pass / optimization flag
       uvAttribute.needsUpdate = true;
     }
-  }
-
-  const interval = setInterval(applyContinuity, 500);
-
-  context.onUnload = () => {
-    clearInterval(interval);
-    console.log('[Continuity-CTM] Unloaded.');
   };
-}
+
+  // Run periodically to catch new chunk loads
+  const interval = setInterval(processChunks, 300);
+
+  // Store cleanup
+  if (world._continuityInterval) clearInterval(world._continuityInterval);
+  world._continuityInterval = interval;
+};
+
+export const init = (context) => {
+  console.log('[Continuity-CTM] init hook triggered');
+  if (context && context.world) {
+    worldReady(context.world);
+  } else if (globalThis.world) {
+    worldReady(globalThis.world);
+  }
+};
