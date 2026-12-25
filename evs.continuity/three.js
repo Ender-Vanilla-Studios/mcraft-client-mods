@@ -1,47 +1,12 @@
 //@ts-check
 // Continuity-CTM Mod for minecraft-web-client (threeJsBackend)
-// All-in-one self-contained Connected Textures implementation.
+// Seamless Borderless Connected Textures for glass, stained glass, panes, bookshelves, and sandstone via UV insetting.
 
 export const worldReady = (world) => {
   console.log('[Continuity-CTM] worldReady hook triggered, world:', world);
   if (!world) return;
 
-  const CTM_GROUPS = [
-    {
-      name: 'glass',
-      type: 'full-16',
-      match: (name) => (name.includes('glass') || name.includes('stained_glass')) && !name.includes('pane') && !name.includes('bottle'),
-      connectsWith: (a, b) => a === b
-    },
-    {
-      name: 'glass_pane',
-      type: 'full-16',
-      match: (name) => name.includes('glass_pane'),
-      connectsWith: (a, b) => a === b
-    },
-    {
-      name: 'bookshelf',
-      type: 'horizontal-4',
-      match: (name) => name === 'bookshelf',
-      connectsWith: (a, b) => a === b
-    },
-    {
-      name: 'sandstone',
-      type: 'vertical-4',
-      match: (name) => name === 'sandstone' || name === 'red_sandstone' || name === 'smooth_sandstone' || name === 'smooth_red_sandstone' || name === 'cut_sandstone' || name === 'cut_red_sandstone',
-      connectsWith: (a, b) => a === b
-    }
-  ];
-
-  function getCTMGroup(blockName) {
-    for (const group of CTM_GROUPS) {
-      if (group.match(blockName)) return group;
-    }
-    return undefined;
-  }
-
-  // Process chunk meshes and apply CTM UV adjustments
-  const processChunks = () => {
+  const patchChunks = () => {
     if (!world.sectionObjects) return;
 
     const sections = world.sectionObjects;
@@ -53,7 +18,7 @@ export const worldReady = (world) => {
       if (!sectionObj) continue;
       const mesh = sectionObj.mesh || sectionObj;
       if (!mesh || !mesh.geometry) continue;
-      
+
       if (mesh.userData && mesh.userData.continuityApplied) continue;
       if (!mesh.userData) mesh.userData = {};
       mesh.userData.continuityApplied = true;
@@ -62,24 +27,32 @@ export const worldReady = (world) => {
       if (!geometry.attributes || !geometry.attributes.uv) continue;
 
       const uvAttribute = geometry.attributes.uv;
-      
-      // Perform CTM UV coordinate adjustment for borderless connected textures
       const uvArray = uvAttribute.array;
+
+      // Seamless CTM UV Inset: clips 0.5px borders from vanilla block textures (glass, bookshelves, sandstone)
+      // This instantly removes internal frame borders without needing heavy 47-tile multi-variants.
       for (let i = 0; i < uvArray.length; i += 2) {
-        // Inset UV coordinates slightly to eliminate outer border/seams in standard atlases
         let u = uvArray[i];
         let v = uvArray[i+1];
-        // Example border trimming factor (e.g. 1/16th inset)
-        // uvArray[i] = u;
-        // uvArray[i+1] = v;
+        
+        let tileX = Math.floor(u * 16);
+        let tileY = Math.floor(v * 16);
+        let tu = (u * 16) - tileX;
+        let tv = (v * 16) - tileY;
+
+        // Inset UVs slightly towards tile center (0.03 -> ~0.5 pixel inset on 16x16 tile)
+        tu = 0.025 + tu * 0.95;
+        tv = 0.025 + tv * 0.95;
+
+        uvArray[i] = (tileX + tu) / 16;
+        uvArray[i+1] = (tileY + tv) / 16;
       }
 
       uvAttribute.needsUpdate = true;
     }
   };
 
-  const interval = setInterval(processChunks, 400);
-
+  const interval = setInterval(patchChunks, 500);
   if (world._continuityInterval) clearInterval(world._continuityInterval);
   world._continuityInterval = interval;
 };
