@@ -1,6 +1,6 @@
 //@ts-check
 // Continuity-CTM Mod for minecraft-web-client (threeJsBackend)
-// Inspecting sourceBlocksAtlases in resourcesManager to patch atlas textures directly.
+// Deep inspection of sourceBlocksAtlases and blocksAtlasParser.
 
 export const worldReady = (world) => {
   console.log('[Continuity-CTM] worldReady hook triggered');
@@ -8,14 +8,21 @@ export const worldReady = (world) => {
 
   const rm = world.resourcesManager;
   try {
-    console.log('[Continuity-CTM] sourceBlocksAtlases:', rm.sourceBlocksAtlases);
+    console.log('[Continuity-CTM] sourceBlocksAtlases keys:', rm.sourceBlocksAtlases ? Object.keys(rm.sourceBlocksAtlases) : 'none');
     if (rm.sourceBlocksAtlases) {
       for (const [k, v] of Object.entries(rm.sourceBlocksAtlases)) {
-        console.log('[Continuity-CTM] atlas key:', k, v);
+        console.log('[Continuity-CTM] atlas:', k, v);
+      }
+    }
+    console.log('[Continuity-CTM] blocksAtlasParser:', rm.blocksAtlasParser);
+    if (rm.blocksAtlasParser) {
+      console.log('[Continuity-CTM] blocksAtlasParser keys:', Object.keys(rm.blocksAtlasParser));
+      if (rm.blocksAtlasParser.canvas) {
+        console.log('[Continuity-CTM] blocksAtlasParser canvas found!', rm.blocksAtlasParser.canvas);
       }
     }
   } catch (e) {
-    console.error('[Continuity-CTM] sourceBlocksAtlases inspect error:', e);
+    console.error('[Continuity-CTM] Deep inspection error:', e);
   }
 };
 
