@@ -5,6 +5,11 @@
  *
  * Format: mcraft-client-mods (https://github.com/zardoy/mcraft-client-mods) — threeJsBackend mod.
  *
+ * v0.3.1 — fix atlas texture resolution: the live client's blocksAtlasJson uses plain texture
+ * names without the `block/` prefix (mc-assets worldBlockProvider.ts strips `block/`/`blocks/`
+ * before querying), so the v0.3.0 `block/<name>` lookups found no families and CTM stayed
+ * disabled. Resolution is now basename-based (exact plain key wins); a permanently unusable
+ * atlas no longer re-logs every frame.
  * v0.3.0 — per-position CTM. No shader patching at all; two ingredients:
  *
  * 1. ATLAS VARIANTS. The block atlas grid has free 16px cells (the packer never fills the
@@ -167,10 +172,18 @@ export const localKeyOf = (lx, ly, lz) => lx | (ly << 4) | (lz << 8)
 /**
  * Builds the CTM family list from CONFIG: {id, basename, type: 'frame'|'band', baseIndex,
  * band?, slots: number[]}. Families missing from the atlas json are skipped.
+ * Atlas json keys are plain texture names WITHOUT the block/ prefix (the mesher strips
+ * 'block/'/'blocks/' before querying — mc-assets worldBlockProvider.ts getTextureInfo), but
+ * resolution is format-agnostic: exact plain key wins, otherwise basename match.
  */
 export const buildFamilies = (atlas, config = CONFIG) => {
   const families = []
-  const byTile = name => atlas.textures?.[`block/${name}`]?.tileIndex
+  const byBasename = new Map()
+  for (const [key, info] of Object.entries(atlas.textures ?? {})) {
+    const basename = textureBasename(key)
+    if (!byBasename.has(basename) || key === basename) byBasename.set(basename, info)
+  }
+  const byTile = name => byBasename.get(name)?.tileIndex
   let id = 0
   for (const basename of config.STATIC_CLEAR_FRAME) {
     const baseIndex = byTile(basename)
@@ -381,7 +394,8 @@ export const stretchVerticalBand = (imageData, yStart, yEnd, sourceTileSize = CO
  * Draws CTM variant tiles into the free cells of a canvas copy of the atlas and applies the
  * static v0.2 base patch (frameless glass family for panes/legacy). Variant pixels always come
  * from the CURRENT (vanilla) atlas image, so re-patching after a resource pack swap is correct.
- * Returns null when the atlas is not ready.
+ * Returns null when the atlas is not ready (transient — retried next frame), or
+ * { error: 'no-targets' } when the atlas json has no CTM targets (permanent for this texture).
  */
 const patchAtlas = (resources, config = CONFIG) => {
   const atlas = resources?.blocksAtlasJson
@@ -394,8 +408,7 @@ const patchAtlas = (resources, config = CONFIG) => {
 
   const families = buildFamilies(atlas, config)
   if (families.length === 0) {
-    console.warn(`${TAG} no CTM target textures found in the atlas json`)
-    return null
+    return { error: 'no-targets' }
   }
   const { free } = computeFreeSlots(atlas, config)
   const skipped = allocateVariantSlots(families, free)
@@ -407,9 +420,9 @@ const patchAtlas = (resources, config = CONFIG) => {
   })
   // Original tile pixels (read BEFORE the base patch) are the source for every variant.
   const originalTile = basename => {
-    const info = atlas.textures[`block/${basename}`]
-    if (!info) return null
-    const { x, y } = tileRect(info.tileIndex)
+    const key = Object.keys(atlas.textures).find(k => textureBasename(k) === basename)
+    if (!key) return null
+    const { x, y } = tileRect(atlas.textures[key].tileIndex)
     return ctx.getImageData(x, y, config.VANILLA_TILE_SIZE, config.VANILLA_TILE_SIZE)
   }
 
@@ -756,7 +769,13 @@ const applyAtlasPatch = () => {
     return
   }
   const patch = patchAtlas(resources)
-  if (!patch) return
+  if (!patch) return // transient (json/image not ready) — retried on the next frame
+  if (patch.error) {
+    // permanent for this texture — mark it patched to stop the per-frame retry
+    console.warn(`${TAG} ${patch.error === 'no-targets' ? 'no CTM target textures found in the atlas json' : patch.error} — CTM disabled`)
+    state.atlasPatchedFor = texture
+    return
+  }
   state.families = patch.families
   state.tileIndexToFamily = patch.tileIndexToFamily
   state.tileIndexToBase = patch.tileIndexToBase
