@@ -4,15 +4,21 @@
 // vines / water) across biome borders, like the vanilla "Biome Blend" option.
 //
 // How it works:
-//  - the client's cube shader tints faces through a 256-entry palette texture,
-//    where each face carries the biome color of its own block (hard borders).
-//  - this mod patches the shared cube shader: tinted faces now sample two
-//    mod-maintained "pre-blended colormap" textures (grass + foliage) that
-//    store the biome-color average of the surrounding blocks for every column.
-//  - water (rendered as legacy vertex-colored geometry) is re-colored on the CPU
-//    with the same blended averages.
-//  - fixed tints (birch/spruce leaves, lily pad) and redstone are detected via
-//    a palette-category texture and are never blended.
+//  - the client's cube shader tints opaque full-cube faces (grass block etc.)
+//    through a 256-entry palette texture: each face carries the biome color of
+//    its own block (hard borders). This mod patches the shared cube shader:
+//    tinted faces sample two mod-maintained "pre-blended colormap" textures
+//    (grass + foliage) that store the biome-color average of the surrounding
+//    columns for every block position.
+//  - everything else biome-colored is rendered by the legacy vertex-color
+//    shaders (water in the global blend buffer; plants/leaves/vines in the
+//    global opaque buffer; per-section meshes only as a rare fallback). This
+//    mod patches those shaders too: each vertex is classified as grass /
+//    foliage / water tint by matching its baked color (biome tint x side/AO
+//    shading) against the column's per-biome reference colors, then re-multiplied
+//    by the blended average of the surrounding columns — entirely GPU-side.
+//  - fixed tints (birch/spruce leaves, lily pad) and redstone never match the
+//    blendable categories and keep their original colors.
 //
 // Settings (Mods page -> select the mod -> "Actions"):
 //  - toggleBlend    — enable/disable blending
@@ -376,8 +382,8 @@ function paintChunks (maxChunks) {
     const pcx = p.x / 16
     const pcz = p.z / 16
     pairs.sort((a, b) =>
-        ((baseCx + a[0] + 0.5 - pcx) ** 2 + (baseCz + a[1] + 0.5 - pcz) ** 2) -
-        ((baseCx + b[0] + 0.5 - pcx) ** 2 + (baseCz + b[1] + 0.5 - pcz) ** 2))
+      ((baseCx + a[0] + 0.5 - pcx) ** 2 + (baseCz + a[1] + 0.5 - pcz) ** 2) -
+      ((baseCx + b[0] + 0.5 - pcx) ** 2 + (baseCz + b[1] + 0.5 - pcz) ** 2))
   }
 
   let painted = 0
@@ -496,23 +502,53 @@ function rebuildBlends () {
   const r = RADIUS_OPTIONS[state.radiusIdx].blocks
   const grassData = textures.grassTex.image.data
   const foliageData = textures.foliageTex.image.data
+  const waterData = textures.waterTex.image.data
+  const oGrassData = textures.origGrassTex.image.data
+  const oFoliageData = textures.origFoliageTex.image.data
+  const oWaterData = textures.origWaterTex.image.data
   for (let z = 0; z < MAP_SIZE; z++) {
     for (let x = 0; x < MAP_SIZE; x++) {
       const i = z * MAP_SIZE + x
       const o = i * 4
+      const colors = colorsForBiomeId(biomeIdBuf[i])
+      if (colors) {
+        oGrassData[o] = colors.grass[0]
+        oGrassData[o + 1] = colors.grass[1]
+        oGrassData[o + 2] = colors.grass[2]
+        oGrassData[o + 3] = 255
+        oFoliageData[o] = colors.foliage[0]
+        oFoliageData[o + 1] = colors.foliage[1]
+        oFoliageData[o + 2] = colors.foliage[2]
+        oFoliageData[o + 3] = 255
+        oWaterData[o] = colors.water[0]
+        oWaterData[o + 1] = colors.water[1]
+        oWaterData[o + 2] = colors.water[2]
+        oWaterData[o + 3] = 255
+      } else {
+        oGrassData[o + 3] = 0
+        oFoliageData[o + 3] = 0
+        oWaterData[o + 3] = 0
+      }
       if (biomeIdBuf[i] < 0) {
         grassData[o + 3] = 0
         foliageData[o + 3] = 0
+        waterData[o + 3] = 0
         continue
       }
       const g = blendedAt(x, z, r, 0) // cat 0 = grass
       const f = blendedAt(x, z, r, 1) // cat 1 = foliage
+      const w = blendedAt(x, z, r, 2) // cat 2 = water
       if (g) { grassData[o] = g[0]; grassData[o + 1] = g[1]; grassData[o + 2] = g[2]; grassData[o + 3] = 255 } else { grassData[o + 3] = 0 }
       if (f) { foliageData[o] = f[0]; foliageData[o + 1] = f[1]; foliageData[o + 2] = f[2]; foliageData[o + 3] = 255 } else { foliageData[o + 3] = 0 }
+      if (w) { waterData[o] = w[0]; waterData[o + 1] = w[1]; waterData[o + 2] = w[2]; waterData[o + 3] = 255 } else { waterData[o + 3] = 0 }
     }
   }
   textures.grassTex.needsUpdate = true
   textures.foliageTex.needsUpdate = true
+  textures.waterTex.needsUpdate = true
+  textures.origGrassTex.needsUpdate = true
+  textures.origFoliageTex.needsUpdate = true
+  textures.origWaterTex.needsUpdate = true
 }
 
 // ---------------------------------------------------------------------------
@@ -534,7 +570,17 @@ function ensureTextures () {
     tex.needsUpdate = true
     return tex
   }
-  textures = { grassTex: makeTex(), foliageTex: makeTex() }
+  // blended = pre-averaged colors (what gets rendered);
+  // orig = per-column reference colors (what the mesher baked into vertices,
+  // used by the legacy shader to classify each vertex category).
+  textures = {
+    grassTex: makeTex(),
+    foliageTex: makeTex(),
+    waterTex: makeTex(),
+    origGrassTex: makeTex(),
+    origFoliageTex: makeTex(),
+    origWaterTex: makeTex()
+  }
 }
 
 function packedSetOf (table) {
@@ -548,9 +594,10 @@ function packedSetOf (table) {
 
 const GRASS_SET = packedSetOf(GRASS_TINTS)
 const FOLIAGE_SET = packedSetOf(FOLIAGE_TINTS)
-const WATER_SET = packedSetOf(WATER_TINTS)
 
-// Category per palette index: 0 = none/other, 1 = grass, 2 = foliage, 3 = water.
+// Category per palette index: 0 = none/other (fixed tints, redstone), 1 = grass, 2 = foliage.
+// Water is NOT palette-rendered (the mesher bakes water colors into legacy
+// vertex-color geometry), so water is handled by the legacy shader patch only.
 function buildCategoryTexture (paletteTex) {
   const THREE = globalThis.THREE
   if (!THREE) return null
@@ -567,7 +614,6 @@ function buildCategoryTexture (paletteTex) {
     let cat = 0
     if (GRASS_SET.has(packed)) cat = 1
     else if (FOLIAGE_SET.has(packed)) cat = 2
-    else if (WATER_SET.has(packed)) cat = 3
     data[i * 4] = cat
   }
   const tex = new THREE.DataTexture(data, 256, 1, THREE.RGBAFormat, THREE.UnsignedByteType)
@@ -607,25 +653,22 @@ const F_TINT_BLOCK = `vec3 tint;
 let targetMaterial = null
 let origVertexShader = null
 let origFragmentShader = null
+let cubeAnchorWarnMat = null
 
-function patchMaterial (mat) {
-  const v = mat.vertexShader || ''
-  const f = mat.fragmentShader || ''
+// Pure cube-shader patch (no material side effects) — shared with the GLSL verifier.
+const debugPatchCubeShaders = (v, f) => {
+  if (!v || !f) return null
+  if (v.includes('v_evsWorldPos') || f.includes('u_evsGrassMap')) return null // already patched
   if (!V_OUT_ANCHOR || !v.includes(V_OUT_ANCHOR) || !V_POS_ANCHOR.test(v) ||
-      !f.includes(F_IN_ANCHOR) || !F_TINT_ANCHOR.test(f)) {
-    console.warn('[biome-blend] cube shader anchors not found, grass/foliage blending unavailable (renderer version mismatch?)')
-    return false
-  }
-  origVertexShader = v
-  origFragmentShader = f
-  mat.vertexShader = v
+    !f.includes(F_IN_ANCHOR) || !F_TINT_ANCHOR.test(f)) return null
+  return {
+    vertex: v
       .replace(V_OUT_ANCHOR, V_OUT_ANCHOR + '\nout vec3 v_evsWorldPos;')
       .replace(V_POS_ANCHOR,
-          'v_evsWorldPos = vec3(float(sX * 16 + int(lx)), float(sY * 16 + int(ly)), float(sZ * 16 + int(lz)));\n    vec3 facePos = BASE[faceId] + u * DU[faceId] + v * DV[faceId];')
-  mat.fragmentShader = f
+        'v_evsWorldPos = vec3(float(sX * 16 + int(lx)), float(sY * 16 + int(ly)), float(sZ * 16 + int(lz)));\n    vec3 facePos = BASE[faceId] + u * DU[faceId] + v * DV[faceId];'),
+    fragment: f
       .replace(F_IN_ANCHOR,
-          F_IN_ANCHOR + `
-in vec3 v_evsWorldPos;
+        F_IN_ANCHOR + `\nin vec3 v_evsWorldPos;
 uniform sampler2D u_evsGrassMap;
 uniform sampler2D u_evsFoliageMap;
 uniform sampler2D u_evsCategories;
@@ -633,6 +676,24 @@ uniform vec2 u_evsMapOrigin;
 uniform float u_evsMapSize;
 uniform float u_evsEnabled;`)
       .replace(F_TINT_ANCHOR, F_TINT_BLOCK)
+  }
+}
+
+function patchMaterial (mat) {
+  const v = mat.vertexShader || ''
+  const f = mat.fragmentShader || ''
+  const patched = debugPatchCubeShaders(v, f)
+  if (!patched) {
+    if (cubeAnchorWarnMat !== mat) {
+      cubeAnchorWarnMat = mat
+      console.warn('[biome-blend] cube shader anchors not found, grass/foliage blending unavailable (renderer version mismatch?)')
+    }
+    return false
+  }
+  origVertexShader = v
+  origFragmentShader = f
+  mat.vertexShader = patched.vertex
+  mat.fragmentShader = patched.fragment
 
   mat.uniforms.u_evsGrassMap = { value: textures.grassTex }
   mat.uniforms.u_evsFoliageMap = { value: textures.foliageTex }
@@ -665,6 +726,12 @@ function syncUniforms () {
   const u = targetMaterial?.uniforms
   if (!u?.u_evsEnabled) return
   try {
+    // rebind after textures were re-created (deactivate -> reactivate in same world)
+    if (textures && u.u_evsGrassMap.value !== textures.grassTex) {
+      u.u_evsGrassMap.value = textures.grassTex
+      u.u_evsFoliageMap.value = textures.foliageTex
+      if (categoryTex) u.u_evsCategories.value = categoryTex
+    }
     u.u_evsMapOrigin.value.set(mapOriginX, mapOriginZ)
     u.u_evsMapSize.value = MAP_SIZE
     u.u_evsEnabled.value = blendEnabled() ? 1 : 0
@@ -672,21 +739,20 @@ function syncUniforms () {
 }
 
 function findCubeMaterial () {
-  const objs = worldRenderer?.sectionObjects
-  if (!objs) return null
-  for (const obj of Object.values(objs)) {
-    let found = null
-    try {
-      obj?.traverse?.(child => {
-        if (found) return
-        const mat = child?.material
-        const geom = child?.geometry
-        if (mat?.uniforms?.u_tintPalette && geom?.getAttribute?.('a_w0')) found = mat
-      })
-    } catch {}
-    if (found) return found
-  }
-  return null
+  // In shader-cubes mode the cube faces live in the GLOBAL block buffer mesh
+  // (scene child with a_w0..a_w3 attributes), not in per-section objects —
+  // search the whole scene graph.
+  if (!worldRenderer?.scene) return null
+  let found = null
+  try {
+    worldRenderer.scene.traverse(child => {
+      if (found) return
+      const mat = child?.material
+      const geom = child?.geometry
+      if (mat?.isShaderMaterial && mat.uniforms?.u_tintPalette && geom?.getAttribute?.('a_w0')) found = mat
+    })
+  } catch {}
+  return found
 }
 
 function ensurePatched () {
@@ -709,89 +775,190 @@ function ensurePatched () {
 }
 
 // ---------------------------------------------------------------------------
-// Legacy vertex-colored geometry (water / non-shader-cubes fallback)
+// Legacy vertex-color shaders (water in the global blend buffer, plants /
+// leaves / vines in the global opaque buffer, per-section fallback meshes).
+// Patched on the GPU: each vertex is classified by matching its baked color
+// against the column reference colors, then re-multiplied by the blended
+// average. No CPU vertex work, survives partial buffer uploads and rebases.
 // ---------------------------------------------------------------------------
-const legacyTracked = new Map() // geometry uuid -> version signature
+const L_V_GLOBAL_ANCHOR = 'vec3 relativePos = a_origin + u_originDelta + position - u_cameraOriginFrac;'
+const L_V_POOLED_ANCHOR = 'vec3 relativePos = modelMatrix[3].xyz + u_originDelta + position - u_cameraOriginFrac;'
+const L_V_COLOR_ANCHOR = 'vColor = color;'
+const L_F_IN_ANCHOR = 'in vec3 vColor;'
+const L_F_COLOR_ANCHOR = 'vec3 rgb = texColor.rgb * vColor * Lm;'
 
-function classifyVertex (r8, g8, b8, colors) {
-  // Vertex colors are biomeColor * sideMultiplier. Find the category whose
-  // biome color fits with a consistent multiplier (0.15..1.1).
-  let best = null
-  let bestResidual = Infinity
-  for (const [cat, col] of [['grass', colors.grass], ['foliage', colors.foliage], ['water', colors.water]]) {
-    const refR = col[0] / 255, refG = col[1] / 255, refB = col[2] / 255
-    if (refR < 0.08) continue
-    const m = r8 / refR
-    if (m < 0.15 || m > 1.1) continue
-    const resid = Math.abs(g8 - refG * m) + Math.abs(b8 - refB * m)
-    if (resid < bestResidual) { bestResidual = resid; best = { cat, m } }
+const L_GLSL_LIB = `
+uniform sampler2D u_evsOrigGrass;
+uniform sampler2D u_evsOrigFoliage;
+uniform sampler2D u_evsOrigWater;
+uniform sampler2D u_evsBlendGrass;
+uniform sampler2D u_evsBlendFoliage;
+uniform sampler2D u_evsBlendWater;
+uniform vec2 u_evsMapOrigin;
+uniform float u_evsMapSize;
+uniform float u_evsEnabled;
+uniform vec3 u_evsRenderOrigin; // global buffers only (unused on pooled meshes)
+out vec3 v_evsColor;
+
+// Vanilla "Biome Blend": pick the vertex category by matching its baked color
+// (biome tint x side/AO shading) against the column reference colors, then
+// re-multiply by the blended average of the surrounding columns. Same
+// heuristic as the CPU classification: grass is checked first, lowest
+// residual wins (threshold 0.09 in 0..1 color units).
+vec3 evsDetect (vec3 vcol, vec2 tc) {
+  vec3 res = vcol;
+  float best = 0.09;
+  vec4 og = texelFetch(u_evsOrigGrass, ivec2(tc), 0);
+  if (og.a > 0.5 && og.r > 0.08) {
+    float m = vcol.r / og.r;
+    if (m >= 0.15 && m <= 1.1) {
+      float resid = abs(vcol.g - og.g * m) + abs(vcol.b - og.b * m);
+      if (resid < best) {
+        vec4 b = texelFetch(u_evsBlendGrass, ivec2(tc), 0);
+        if (b.a > 0.5) { best = resid; res = b.rgb * m; }
+      }
+    }
   }
-  return bestResidual < 0.09 ? best : null
+  vec4 ofo = texelFetch(u_evsOrigFoliage, ivec2(tc), 0);
+  if (ofo.a > 0.5 && ofo.r > 0.08) {
+    float m = vcol.r / ofo.r;
+    if (m >= 0.15 && m <= 1.1) {
+      float resid = abs(vcol.g - ofo.g * m) + abs(vcol.b - ofo.b * m);
+      if (resid < best) {
+        vec4 b = texelFetch(u_evsBlendFoliage, ivec2(tc), 0);
+        if (b.a > 0.5) { best = resid; res = b.rgb * m; }
+      }
+    }
+  }
+  vec4 ow = texelFetch(u_evsOrigWater, ivec2(tc), 0);
+  if (ow.a > 0.5 && ow.r > 0.08) {
+    float m = vcol.r / ow.r;
+    if (m >= 0.15 && m <= 1.1) {
+      float resid = abs(vcol.g - ow.g * m) + abs(vcol.b - ow.b * m);
+      if (resid < best) {
+        vec4 b = texelFetch(u_evsBlendWater, ivec2(tc), 0);
+        if (b.a > 0.5) { best = resid; res = b.rgb * m; }
+      }
+    }
+  }
+  return res;
+}`
+
+// Pure legacy-shader patch (no material side effects) — shared with the GLSL verifier.
+const debugPatchLegacyShaders = (v, f) => {
+  if (!v || !f) return null
+  if (v.includes('u_evsOrigGrass') || f.includes('v_evsColor')) return null // already patched
+  const isGlobal = v.includes(L_V_GLOBAL_ANCHOR)
+  const isPooled = v.includes(L_V_POOLED_ANCHOR)
+  if (!isGlobal && !isPooled) return null
+  if (!v.includes(L_V_COLOR_ANCHOR) || !f.includes(L_F_IN_ANCHOR) || !f.includes(L_F_COLOR_ANCHOR)) return null
+  // World block position: global buffers keep per-vertex section origin
+  // (a_origin = sectionWorld - renderOrigin); pooled meshes translate via
+  // modelMatrix (worldX = sectionWorld + 8, positions are section-local -8..8).
+  const worldExpr = isGlobal
+    ? '(a_origin + u_evsRenderOrigin + position)'
+    : '(modelMatrix[3].xyz + position)'
+  const vertex = v
+    .replace('void main() {', L_GLSL_LIB + '\nvoid main() {')
+    .replace(L_V_COLOR_ANCHOR, `{
+  vec2 evsTexel = floor(${worldExpr}.xz) - u_evsMapOrigin;
+  vec3 evsOut = color;
+  if (u_evsEnabled > 0.5 && evsTexel.x >= 0.0 && evsTexel.y >= 0.0 && evsTexel.x < u_evsMapSize && evsTexel.y < u_evsMapSize) {
+    evsOut = evsDetect(color, evsTexel);
+  }
+  v_evsColor = evsOut;
+}
+    vColor = color;`)
+  const fragment = f
+    .replace(L_F_IN_ANCHOR, L_F_IN_ANCHOR + '\nin vec3 v_evsColor;\nuniform float u_evsEnabled;')
+    .replace(L_F_COLOR_ANCHOR, 'vec3 rgb = texColor.rgb * (u_evsEnabled > 0.5 ? v_evsColor : vColor) * Lm;')
+  return { vertex, fragment, isGlobal }
 }
 
-function recolorLegacyGeometry (geometry, sectionObj) {
-  const colAttr = geometry.getAttribute('color')
-  const posAttr = geometry.getAttribute('position')
-  if (!colAttr?.array || !posAttr?.array) return
-  if (!blendEnabled()) return // keep original colors when disabled
-  const itemSize = colAttr.itemSize || 3
-  const r = RADIUS_OPTIONS[state.radiusIdx].blocks
-  const wx0 = sectionObj.worldX, wz0 = sectionObj.worldZ
-  if (!Number.isFinite(wx0) || !Number.isFinite(wz0)) return
-  const arr = colAttr.array
-  const pos = posAttr.array
-  const n = colAttr.count
-  let changed = 0
-  for (let i = 0; i < n; i++) {
-    const lx = pos[i * 3], lz = pos[i * 3 + 2]
-    const wx = wx0 + lx + 8
-    const wz = wz0 + lz + 8
-    const tx = Math.floor(wx) - mapOriginX
-    const tz = Math.floor(wz) - mapOriginZ
-    if (tx < 0 || tz < 0 || tx >= MAP_SIZE || tz >= MAP_SIZE) continue
-    const centerBiome = biomeIdBuf[tz * MAP_SIZE + tx]
-    if (centerBiome < 0) continue
-    const colors = colorsForBiomeId(centerBiome)
-    if (!colors) continue
-    const r8 = arr[i * itemSize], g8 = arr[i * itemSize + 1], b8 = arr[i * itemSize + 2]
-    const match = classifyVertex(r8, g8, b8, colors)
-    if (!match) continue
-    const catIdx = { grass: 0, foliage: 1, water: 2 }[match.cat]
-    const blended = blendedAt(tx, tz, r, catIdx)
-    if (!blended) continue
-    const ref = colors[match.cat]
-    // preserve the baked side/ao multiplier: new = blended * (orig / ref)
-    const mr = ref[0] > 8 ? r8 * 255 / ref[0] : 1
-    const mg = ref[1] > 8 ? g8 * 255 / ref[1] : 1
-    const mb = ref[2] > 8 ? b8 * 255 / ref[2] : 1
-    arr[i * itemSize] = blended[0] / 255 * mr
-    arr[i * itemSize + 1] = blended[1] / 255 * mg
-    arr[i * itemSize + 2] = blended[2] / 255 * mb
-    changed++
-  }
-  if (changed) colAttr.needsUpdate = true
+const legacyPatched = new Set()
+
+function patchLegacyMaterial (mat) {
+  if (!textures || !globalThis.THREE || mat?.userData?.__evsLegacy) return false
+  const patched = debugPatchLegacyShaders(mat.vertexShader, mat.fragmentShader)
+  if (!patched) return false
+  mat.userData.__evsLegacyOrig = { v: mat.vertexShader, f: mat.fragmentShader }
+  mat.vertexShader = patched.vertex
+  mat.fragmentShader = patched.fragment
+  mat.uniforms.u_evsOrigGrass = { value: textures.origGrassTex }
+  mat.uniforms.u_evsOrigFoliage = { value: textures.origFoliageTex }
+  mat.uniforms.u_evsOrigWater = { value: textures.origWaterTex }
+  mat.uniforms.u_evsBlendGrass = { value: textures.grassTex }
+  mat.uniforms.u_evsBlendFoliage = { value: textures.foliageTex }
+  mat.uniforms.u_evsBlendWater = { value: textures.waterTex }
+  mat.uniforms.u_evsMapOrigin = { value: new (globalThis.THREE.Vector2)(mapOriginX, mapOriginZ) }
+  mat.uniforms.u_evsMapSize = { value: MAP_SIZE }
+  mat.uniforms.u_evsEnabled = { value: blendEnabled() ? 1 : 0 }
+  if (patched.isGlobal) mat.uniforms.u_evsRenderOrigin = { value: new (globalThis.THREE.Vector3)() }
+  mat.needsUpdate = true
+  mat.userData.__evsLegacy = true
+  legacyPatched.add(mat)
+  console.log('[biome-blend] legacy shader patched (' + (patched.isGlobal ? 'global buffer' : 'pooled mesh') + ')')
+  return true
 }
 
-function recolorLegacyMeshes () {
-  const objs = worldRenderer?.sectionObjects
-  if (!objs) return
-  for (const obj of Object.values(objs)) {
-    if (!obj || !Number.isFinite(obj.worldX)) continue
+let legacyScanCounter = 0
+
+function ensureLegacyPatched () {
+  if (!worldRenderer?.scene || !textures) return
+  // materials are created lazily as the first legacy sections mesh; rescan
+  // every 5th tick (~1.5 s) to catch late-created / cloned (fade pass) materials
+  if (legacyScanCounter++ % 5 !== 0) return
+  try {
+    worldRenderer.scene.traverse(obj => {
+      const mats = Array.isArray(obj?.material) ? obj.material : [obj?.material]
+      for (const mat of mats) {
+        if (mat?.isShaderMaterial && !mat.userData?.__evsLegacy) patchLegacyMaterial(mat)
+      }
+    })
+  } catch {}
+}
+
+function syncLegacyUniforms () {
+  if (!legacyPatched.size) return
+  let ro = null
+  try { ro = worldRenderer?.chunkMeshManager?.getRenderOrigin?.() } catch {}
+  const enabled = blendEnabled() ? 1 : 0
+  for (const mat of legacyPatched) {
+    const u = mat?.uniforms
+    if (!u?.u_evsEnabled) continue
     try {
-      obj.traverse?.(child => {
-        const geometry = child?.geometry
-        if (!geometry?.getAttribute) return
-        if (geometry.getAttribute('a_w0')) return // shader-cubes path
-        const colAttr = geometry.getAttribute('color')
-        const posAttr = geometry.getAttribute('position')
-        if (!colAttr || !posAttr) return
-        const sig = colAttr.version + ':' + posAttr.version + ':' + colAttr.count
-        if (legacyTracked.get(geometry.uuid) === sig) return
-        legacyTracked.set(geometry.uuid, sig)
-        recolorLegacyGeometry(geometry, obj)
-      })
+      if (textures && u.u_evsBlendGrass.value !== textures.grassTex) {
+        u.u_evsOrigGrass.value = textures.origGrassTex
+        u.u_evsOrigFoliage.value = textures.origFoliageTex
+        u.u_evsOrigWater.value = textures.origWaterTex
+        u.u_evsBlendGrass.value = textures.grassTex
+        u.u_evsBlendFoliage.value = textures.foliageTex
+        u.u_evsBlendWater.value = textures.waterTex
+      }
+      u.u_evsMapOrigin.value.set(mapOriginX, mapOriginZ)
+      u.u_evsMapSize.value = MAP_SIZE
+      u.u_evsEnabled.value = enabled
+      if (u.u_evsRenderOrigin && ro) u.u_evsRenderOrigin.value.set(ro.x, ro.y, ro.z)
     } catch {}
   }
+}
+
+function restoreLegacyMaterials () {
+  for (const mat of legacyPatched) {
+    try {
+      const orig = mat.userData?.__evsLegacyOrig
+      if (orig) {
+        mat.vertexShader = orig.v
+        mat.fragmentShader = orig.f
+        for (const key of ['u_evsOrigGrass', 'u_evsOrigFoliage', 'u_evsOrigWater', 'u_evsBlendGrass', 'u_evsBlendFoliage', 'u_evsBlendWater', 'u_evsMapOrigin', 'u_evsMapSize', 'u_evsEnabled', 'u_evsRenderOrigin']) {
+          delete mat.uniforms[key]
+        }
+        mat.needsUpdate = true
+      }
+      if (mat.userData) delete mat.userData.__evsLegacy
+    } catch {}
+  }
+  legacyPatched.clear()
 }
 
 // ---------------------------------------------------------------------------
@@ -806,8 +973,8 @@ function showOverlay (text) {
       overlayEl = document.createElement('div')
       overlayEl.id = 'evs-biome-blend-status'
       overlayEl.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:99999;' +
-          'background:rgba(0,0,0,0.55);color:#fff;font:14px monospace;padding:4px 10px;border-radius:4px;' +
-          'pointer-events:none;transition:opacity .3s;opacity:0;text-shadow:1px 1px 0 #000;'
+        'background:rgba(0,0,0,0.55);color:#fff;font:14px monospace;padding:4px 10px;border-radius:4px;' +
+        'pointer-events:none;transition:opacity .3s;opacity:0;text-shadow:1px 1px 0 #000;'
       document.body?.appendChild(overlayEl)
     }
     overlayEl.textContent = text
@@ -856,19 +1023,30 @@ let chunkLoadHook = null
 let disposed = false
 
 function setWorld (world) {
-  if (disposed || !world) return
+  if (disposed || !world || world === worldRenderer) return
   worldRenderer = world
+  legacyPatched.clear() // new world => new materials
   startLoop()
 }
+
+let worldTicks = 0
+let diagLogged = false
 
 function tick () {
   try {
     if (disposed) return
     if (!worldRenderer && globalThis.world) setWorld(globalThis.world)
     if (!worldRenderer) return
+    worldTicks++
     ensurePatched()
+    ensureLegacyPatched()
     if (!blendEnabled()) {
       if (targetMaterial) syncUniforms()
+      syncLegacyUniforms()
+      if (!diagLogged && worldTicks >= 40) {
+        diagLogged = true
+        console.log('[biome-blend] blending is off (disabled or radius 0) — use mod Actions to enable')
+      }
       return
     }
     ensureMapAnchor()
@@ -878,7 +1056,15 @@ function tick () {
       mapDirty = false
     }
     syncUniforms()
-    recolorLegacyMeshes()
+    syncLegacyUniforms()
+    if (!diagLogged && worldTicks >= 40) {
+      diagLogged = true
+      if (!targetMaterial && !legacyPatched.size) {
+        console.warn('[biome-blend] no renderer materials found after ~12 s (sections:', Object.keys(worldRenderer.sectionObjects || {}).length, ') — renderer version mismatch?')
+      } else {
+        console.log('[biome-blend] active: cube shader ' + (targetMaterial ? 'patched' : 'not found') + ', legacy materials: ' + legacyPatched.size)
+      }
+    }
   } catch (e) {
     console.warn('[biome-blend] tick error:', e?.message || e)
   }
@@ -915,16 +1101,20 @@ function cleanup () {
     }
   } catch {}
   restoreMaterial()
+  restoreLegacyMaterials()
   try {
-    textures?.grassTex?.dispose?.()
-    textures?.foliageTex?.dispose?.()
+    if (textures) {
+      for (const tex of Object.values(textures)) tex?.dispose?.()
+    }
     categoryTex?.dispose?.()
   } catch {}
   textures = null
   categoryTex = null
-  legacyTracked.clear()
   paintedChunks.clear()
   biomeIdBuf.fill(-1)
+  worldTicks = 0
+  diagLogged = false
+  cubeAnchorWarnMat = null
   worldRenderer = null
 }
 
@@ -936,6 +1126,7 @@ export default (backend) => {
   disposed = false
   hookChunkEvents()
   if (globalThis.world) setWorld(globalThis.world)
+  console.log('[biome-blend] three.js backend loaded (v0.1.1)')
   if (!attachTimer) {
     attachTimer = setInterval(() => {
       if (attachActions() && attachTimer) { clearInterval(attachTimer); attachTimer = null }
@@ -948,6 +1139,7 @@ export const worldReady = (world) => {
   disposed = false
   hookChunkEvents()
   setWorld(world)
+  console.log('[biome-blend] world renderer attached')
 }
 
 export const menuBackgroundReady = () => {
@@ -977,7 +1169,9 @@ export const __debug = {
   MAP_SIZE,
   RADIUS_OPTIONS,
   buildCategoryTexture,
-  classifyVertex,
+  debugPatchCubeShaders,
+  debugPatchLegacyShaders,
   ensureSat,
+  get legacyPatched () { return legacyPatched },
   get paintedChunks () { return paintedChunks }
 }
