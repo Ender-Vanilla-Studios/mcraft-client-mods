@@ -1,8 +1,14 @@
 {
   "packages": [
     {
-      "name": "evs.continuity",
+      "name": "evs.continuity-easy",
       "version": "0.0.1.3",
+      "threeJsBackend": true,
+      "description": "Connected textures for glass"
+    },
+    {
+      "name": "evs.continuity",
+      "version": "0.0.1.1",
       "threeJsBackend": true,
       "description": "Connected textures for glass, stained glass, panes, bookshelves and sandstone"
     },
