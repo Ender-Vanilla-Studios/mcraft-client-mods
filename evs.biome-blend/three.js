@@ -1,5 +1,5 @@
 /*
- * evs.biome-blend v0.3.0 — Biome Blend для mcraft (zardoy/minecraft-web-client)
+ * evs.biome-blend v0.4.0 — Biome Blend для mcraft (zardoy/minecraft-web-client)
  *
  * Плавно смешивает биомные цвета на границах биомов:
  *   - трава (grass_block, высокая трава, папоротники, сахарный тростник)
@@ -16,6 +16,23 @@
  *     mod-evs.biome-blend-radius   (0 = без смешивания, 3, 5, 7 = NxN)
  *   Изменения применяются сразу, без перезагрузки мира.
  *
+ * ЧТО ИСПРАВЛЕНО В v0.4.0 (причина "рендер по пизде" в v0.3.0):
+ *   1. Множитель цвета в legacy-пути кодировался как ratio*127, а шейдер
+ *      читал его как ratio*255 -> вся вода и растения темнели вдвое,
+ *      вода под туманом превращалась в серую сталь. Убрано совсем.
+ *   2. В blend-буфер legacy-пути попадает не только вода, но и листва/стекло/
+ *      лёд (mesher-shared models.ts: semiTransparent -> blend bucket).
+ *      В v0.3.0 ко ВСЕМУ blend-буферу применялся множитель ВОДЫ -> листья
+ *      перекрашивались водным цветом. Теперь категория (трава/листва/вода)
+ *      определяется по цвету вершины: мешер запекает tint*скаляр, поэтому
+ *      чистый цвет биома опознаётся точно, и к листве применяется листвяной
+ *      множитель, к воде — водный, к стеклу (серый цвет) — ничего.
+ *   3. Не учитывался renderOrigin (floating origin): a_origin + position в
+ *      global-буфере — это позиция МИРУС renderOrigin (GlobalLegacyBuffer
+ *      пишет a_origin = sectionOrigin - renderOrigin). Теперь renderOrigin
+ *      передаётся в шейдер отдельным uniform и карта семплится правильно
+ *      даже после дальних переходов по миру.
+ *
  * Опционально (в JSON-манифест мода можно добавить кнопку на странице модов):
  *   "actionsMain": { "cycleRadius": { "label": "Cycle blend radius" } }
  * Мод сам регистрирует метод cycleRadius при запуске.
@@ -26,7 +43,7 @@
 // ============================================================================
 
 const BB_MOD_ID = 'evs.biome-blend'
-const BB_VERSION = 'v0.3.0'
+const BB_VERSION = 'v0.4.0'
 const bbKey = n => `mod-${BB_MOD_ID}-${n}`
 
 const bbLog = (...args) => console.log('[biome-blend]', ...args)
@@ -98,15 +115,18 @@ const bbState = {
   matLegacyBlend: null,
   attachDoneLogged: false,
   // textures / data
-  texGrass: null,
-  texFoliage: null,
-  texMulOpaque: null,
-  texMulWater: null,
+  texGrass: null, // blended grass RGB (cube + legacy blend map)
+  texFoliage: null, // blended foliage RGB (cube + legacy blend map)
+  texWaterBlended: null, // blended water RGB (legacy)
+  texPureGrass: null, // чистый цвет травы СВОЕГО биома (legacy: опознание категории)
+  texPureFoliage: null, // чистый цвет листвы своего биома (legacy)
+  texPureWater: null, // чистый цвет воды своего биома (legacy)
   texTintCat: null,
   biomeIds: null, // Int16Array, -1 = неизвестно
   mapCenter: { x: 0, z: 0 },
   mapOrigin: { x: -128, z: -128 }, // мировые координаты texel (0,0)
-  sharedOriginUniform: { x: 0, y: 0 }, // общий объект для u_bbMapOrigin у всех материалов
+  sharedOriginUniform: { x: 0, y: 0 }, // общий объект u_bbMapOrigin (мировые координаты) у всех материалов
+  sharedRenderOrigin: { x: 0, y: 0, z: 0 }, // общий объект u_bbRenderOrigin (floating origin рендера)
   // tint model
   catOf: null, // Uint8Array(256): 0 нет, 1 grass, 2 foliage, 3 constant, 4 redstone
   colorCache: new Map(), // biomeId -> Float32Array(9): grass rgb, foliage rgb, water rgb
@@ -201,8 +221,10 @@ function bbCreateTextures () {
   if (bbState.texGrass) return
   bbState.texGrass = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
   bbState.texFoliage = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
-  bbState.texMulOpaque = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
-  bbState.texMulWater = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texWaterBlended = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texPureGrass = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texPureFoliage = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texPureWater = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
   bbState.texTintCat = bbMakeDataTexture(256, 1)
   // категория индекса палитры в R-канале
   const catData = bbState.texTintCat.image.data
@@ -219,6 +241,11 @@ function bbCreateTextures () {
 // ============================================================================
 // ЧАСТЬ 4. GLSL-ПАТЧИ
 // ============================================================================
+
+// --- Cube-путь (opaque кубы: трава-блок, листва-блок и т.д.) -----------------
+// sX/sZ в cube-шейдере — АБСОЛЮТНЫЕ мировые секционные координаты
+// (cubeBlockShader.ts: sX = (a_w3 & 0xFFFF | ...) - 2097152), поэтому
+// мировые координаты считаются без renderOrigin.
 
 const BB_CUBE_VERTEX_DECL = [
   '// --- evs.biome-blend ---',
@@ -263,30 +290,81 @@ const BB_CUBE_FRAGMENT_DECL = [
   'in float v_bbBlend;'
 ].join('\n')
 
+// --- Legacy-путь (global-буферы: вода/лава/стекло + крестовые растения) ------
+// ВАЖНО: a_origin + position в global-буфере — это позиция МИРУС renderOrigin
+// (GlobalLegacyBuffer.addSection пишет a_origin = sectionOrigin - renderOrigin).
+// Полный мир = renderOrigin + a_origin + position. renderOrigin приходит
+// отдельным uniform (u_bbRenderOrigin), его читает map-loop.
+//
+// Мешер запекает в vColor = biomeTint * скалярное затенение (AO, side shading,
+// вода: 1.0 / 0.8 / 0.6 — vertexTintAoColor и renderLiquid). Скаляр не меняет
+// оттенок, поэтому категория (трава/листва/вода) опознаётся по чистому цвету
+// биома: m = dot(v,p)/dot(p,p), остаток |v - p*m|. К победившей категории
+// применяется её смешанный цвет: vColor = blended * m. Серые вершины
+// (нетонированные блоки: стекло, лёд, цветы, факелы) пропускаются.
 const BB_LEGACY_VERTEX_DECL = [
   '// --- evs.biome-blend ---',
-  'uniform sampler2D u_bbMulMap;',
+  'uniform sampler2D u_bbPureGrass;',
+  'uniform sampler2D u_bbPureFoliage;',
+  'uniform sampler2D u_bbPureWater;',
+  'uniform sampler2D u_bbBlendGrass;',
+  'uniform sampler2D u_bbBlendFoliage;',
+  'uniform sampler2D u_bbBlendWater;',
   'uniform vec2 u_bbMapOrigin;',
+  'uniform vec3 u_bbRenderOrigin;',
   'uniform float u_bbMapSize;',
   'uniform float u_bbBlendEnable;'
 ].join('\n')
 
 // Вставляется после "vColor = color;" в global vertex shader.
-// a_origin + position = абсолютные мировые координаты вершины (до
-// камеры-относительных преобразований u_originDelta/u_cameraOriginFrac).
-// Серые (r==g==b) вершины — нетонированные блоки (цветы, факелы, лестницы,
-// запечённое AO от [1,1,1]-тинта) — множитель к ним не применяется.
 const BB_LEGACY_VERTEX_COMPUTE = [
-  '    // --- evs.biome-blend: legacy tint ratio correction ---',
+  '    // --- evs.biome-blend: per-vertex biome blend (legacy path) ---',
   '    if (u_bbBlendEnable > 0.5) {',
-  '        vec2 bbW = (a_origin + position).xz;',
+  '        vec2 bbW = (a_origin + position).xz + u_bbRenderOrigin.xz;',
   '        vec2 bbUV = (bbW - u_bbMapOrigin) / u_bbMapSize;',
   '        if (bbUV.x >= 0.0 && bbUV.x < 1.0 && bbUV.y >= 0.0 && bbUV.y < 1.0) {',
-  '            vec4 bbM = texelFetch(u_bbMulMap, ivec2(bbUV * u_bbMapSize), 0);',
-  '            if (bbM.a > 0.5) {',
-  '                float bbGrayDiff = abs(vColor.r - vColor.g) + abs(vColor.g - vColor.b);',
-  '                float bbTinted = step(0.004, bbGrayDiff);',
-  '                vColor *= mix(vec3(1.0), bbM.rgb, bbTinted);',
+  '            float bbGray = abs(vColor.r - vColor.g) + abs(vColor.g - vColor.b);',
+  '            if (bbGray > 0.004) {',
+  '                ivec2 bbT = ivec2(bbUV * u_bbMapSize);',
+  '                vec3 bbBest = vColor.rgb;',
+  '                float bbBestD = 1e9;',
+  '                vec4 bbP = texelFetch(u_bbPureGrass, bbT, 0);',
+  '                if (bbP.a > 0.5) {',
+  '                    float bbDp = dot(bbP.rgb, bbP.rgb);',
+  '                    if (bbDp > 1e-6) {',
+  '                        float bbM = clamp(dot(vColor.rgb, bbP.rgb) / bbDp, 0.05, 1.15);',
+  '                        float bbD = dot(abs(vColor.rgb - bbP.rgb * bbM), vec3(1.0));',
+  '                        if (bbD < bbBestD) {',
+  '                            vec4 bbB = texelFetch(u_bbBlendGrass, bbT, 0);',
+  '                            if (bbB.a > 0.5) { bbBestD = bbD; bbBest = bbB.rgb * bbM; }',
+  '                        }',
+  '                    }',
+  '                }',
+  '                bbP = texelFetch(u_bbPureFoliage, bbT, 0);',
+  '                if (bbP.a > 0.5) {',
+  '                    float bbDp = dot(bbP.rgb, bbP.rgb);',
+  '                    if (bbDp > 1e-6) {',
+  '                        float bbM = clamp(dot(vColor.rgb, bbP.rgb) / bbDp, 0.05, 1.15);',
+  '                        float bbD = dot(abs(vColor.rgb - bbP.rgb * bbM), vec3(1.0));',
+  '                        if (bbD < bbBestD) {',
+  '                            vec4 bbB = texelFetch(u_bbBlendFoliage, bbT, 0);',
+  '                            if (bbB.a > 0.5) { bbBestD = bbD; bbBest = bbB.rgb * bbM; }',
+  '                        }',
+  '                    }',
+  '                }',
+  '                bbP = texelFetch(u_bbPureWater, bbT, 0);',
+  '                if (bbP.a > 0.5) {',
+  '                    float bbDp = dot(bbP.rgb, bbP.rgb);',
+  '                    if (bbDp > 1e-6) {',
+  '                        float bbM = clamp(dot(vColor.rgb, bbP.rgb) / bbDp, 0.05, 1.15);',
+  '                        float bbD = dot(abs(vColor.rgb - bbP.rgb * bbM), vec3(1.0));',
+  '                        if (bbD < bbBestD) {',
+  '                            vec4 bbB = texelFetch(u_bbBlendWater, bbT, 0);',
+  '                            if (bbB.a > 0.5) { bbBestD = bbD; bbBest = bbB.rgb * bbM; }',
+  '                        }',
+  '                    }',
+  '                }',
+  '                if (bbBestD < 0.05) vColor.rgb = bbBest;',
   '            }',
   '        }',
   '    }'
@@ -428,13 +506,20 @@ function bbPatchCubeMaterial (mat) {
       return false
     }
     mat.fragmentShader = newFs.replace(fAnchor, fAnchor + '\n    if (v_bbBlend > 0.5) tint = v_bbTint;')
+    // ВАЖНО: bbAddUniforms сам оборачивает значение в { value } — передаём
+    // ГОЛЫЕ значения. В v0.3.0 сюда попадали { value: ... } и получалась
+    // двойная обёртка { value: { value: ... } } — three.js вызывал
+    // gl.uniform2fv с объектом, WebGL бросал TypeError, кадр падал после
+    // clear() и частичной отрисовки (preserveDrawingBuffer: true) -> на
+    // экране зависал недорисованный кадр: земля есть, вода и растения
+    // исчезли. Это и было "рендер по пизде".
     bbAddUniforms(mat, {
-      u_bbGrassMap: { value: bbState.texGrass },
-      u_bbFoliageMap: { value: bbState.texFoliage },
-      u_bbTintCat: { value: bbState.texTintCat },
-      u_bbMapOrigin: { value: bbState.sharedOriginUniform },
-      u_bbMapSize: { value: MAP_SIZE },
-      u_bbBlendEnable: { value: bbEnableValue() }
+      u_bbGrassMap: bbState.texGrass,
+      u_bbFoliageMap: bbState.texFoliage,
+      u_bbTintCat: bbState.texTintCat,
+      u_bbMapOrigin: bbState.sharedOriginUniform,
+      u_bbMapSize: MAP_SIZE,
+      u_bbBlendEnable: bbEnableValue()
     })
     mat.needsUpdate = true
     const paletteOk = bbSelfCheckPalette(mat)
@@ -468,11 +553,18 @@ function bbPatchLegacyMaterial (mat, kind) {
       return false
     }
     mat.vertexShader = newVs.replace(anchor, anchor + '\n' + BB_LEGACY_VERTEX_COMPUTE)
+    // голые значения — обёртку в { value } делает bbAddUniforms (см. куб выше)
     bbAddUniforms(mat, {
-      u_bbMulMap: { value: kind === 'blend' ? bbState.texMulWater : bbState.texMulOpaque },
-      u_bbMapOrigin: { value: bbState.sharedOriginUniform },
-      u_bbMapSize: { value: MAP_SIZE },
-      u_bbBlendEnable: { value: bbEnableValue() }
+      u_bbPureGrass: bbState.texPureGrass,
+      u_bbPureFoliage: bbState.texPureFoliage,
+      u_bbPureWater: bbState.texPureWater,
+      u_bbBlendGrass: bbState.texGrass,
+      u_bbBlendFoliage: bbState.texFoliage,
+      u_bbBlendWater: bbState.texWaterBlended,
+      u_bbMapOrigin: bbState.sharedOriginUniform,
+      u_bbRenderOrigin: bbState.sharedRenderOrigin,
+      u_bbMapSize: MAP_SIZE,
+      u_bbBlendEnable: bbEnableValue()
     })
     mat.needsUpdate = true
     if (kind === 'blend') bbState.matLegacyBlend = mat
@@ -531,6 +623,35 @@ function bbColumnBiome (wx, wz) {
   return -1
 }
 
+// Синхронное перестроение (тесты и отладка через window.biomeBlend.rebuildNow)
+function bbRebuildSync () {
+  if (!bbState.biomeIds || !bbState.world) return false
+  if (bbState.rebuilding) return false
+  bbState.rebuilding = true
+  try {
+    const center = bbGetCenter()
+    bbState.mapCenter = { x: center.x, z: center.z }
+    bbState.lastCenter = { x: center.x, z: center.z }
+    const x0 = center.x - MAP_SIZE / 2
+    const z0 = center.z - MAP_SIZE / 2
+    bbState.mapOrigin = { x: x0, z: z0 }
+    bbState.sharedOriginUniform.x = x0
+    bbState.sharedOriginUniform.y = z0
+    bbState.biomeIds.fill(-1)
+    const ids = bbState.biomeIds
+    for (let row = 0; row < MAP_SIZE; row++) {
+      const wz = z0 + row
+      for (let col = 0; col < MAP_SIZE; col++) {
+        ids[row * MAP_SIZE + col] = bbColumnBiome(x0 + col, wz)
+      }
+    }
+    bbFinishRebuild(bbRadius())
+    return true
+  } finally {
+    bbState.rebuilding = false
+  }
+}
+
 // Порционная перезагрузка id биомов (чтобы не фризить страницу)
 function bbStartRebuild () {
   if (bbState.rebuilding || !bbState.biomeIds || !bbState.world) return
@@ -570,87 +691,87 @@ function bbStartRebuild () {
   setTimeout(step, 0)
 }
 
+// Записывает RGBA texel (все компоненты 0..255)
+function bbWriteTexel (data, t4, r, g, b, a) {
+  data[t4] = Math.max(0, Math.min(255, Math.round(r * 255)))
+  data[t4 + 1] = Math.max(0, Math.min(255, Math.round(g * 255)))
+  data[t4 + 2] = Math.max(0, Math.min(255, Math.round(b * 255)))
+  data[t4 + 3] = a
+}
+
 function bbFinishRebuild (radius) {
   try {
     const ids = bbState.biomeIds
-    const grassData = bbState.texGrass.image.data
-    const foliageData = bbState.texFoliage.image.data
-    const mulOpaqueData = bbState.texMulOpaque.image.data
-    const mulWaterData = bbState.texMulWater.image.data
+    const grassData = bbState.texGrass.image.data // blended grass
+    const foliageData = bbState.texFoliage.image.data // blended foliage
+    const waterData = bbState.texWaterBlended.image.data // blended water
+    const pureGrassData = bbState.texPureGrass.image.data
+    const pureFoliageData = bbState.texPureFoliage.image.data
+    const pureWaterData = bbState.texPureWater.image.data
     const off = Math.floor(radius / 2)
 
     for (let row = 0; row < MAP_SIZE; row++) {
       for (let col = 0; col < MAP_SIZE; col++) {
         const t = row * MAP_SIZE + col
+        const t4 = t * 4
         const ownId = ids[t]
+        if (ownId < 0) {
+          // texel без данных: alpha 0 — шейдер оставляет ванильный цвет
+          bbWriteTexel(grassData, t4, 0, 0, 0, 0)
+          bbWriteTexel(foliageData, t4, 0, 0, 0, 0)
+          bbWriteTexel(waterData, t4, 0, 0, 0, 0)
+          bbWriteTexel(pureGrassData, t4, 0, 0, 0, 0)
+          bbWriteTexel(pureFoliageData, t4, 0, 0, 0, 0)
+          bbWriteTexel(pureWaterData, t4, 0, 0, 0, 0)
+          continue
+        }
+        // среднее по NxN-окрестности (только известные биомы)
         let gR = 0; let gG = 0; let gB = 0
         let fR = 0; let fG = 0; let fB = 0
         let wR = 0; let wG = 0; let wB = 0
         let n = 0
-        if (ownId >= 0) {
-          if (off <= 0) {
-            const c = bbBiomeColors(ownId)
-            gR = c[0]; gG = c[1]; gB = c[2]
-            fR = c[3]; fG = c[4]; fB = c[5]
-            wR = c[6]; wG = c[7]; wB = c[8]
-            n = 1
-          } else {
-            const zStart = Math.max(0, row - off)
-            const zEnd = Math.min(MAP_SIZE - 1, row + off)
-            const xStart = Math.max(0, col - off)
-            const xEnd = Math.min(MAP_SIZE - 1, col + off)
-            for (let dz = zStart; dz <= zEnd; dz++) {
-              const base = dz * MAP_SIZE
-              for (let dx = xStart; dx <= xEnd; dx++) {
-                const id = ids[base + dx]
-                if (id < 0) continue
-                const c = bbBiomeColors(id)
-                gR += c[0]; gG += c[1]; gB += c[2]
-                fR += c[3]; fG += c[4]; fB += c[5]
-                wR += c[6]; wG += c[7]; wB += c[8]
-                n++
-              }
-            }
-          }
-        }
-        const t4 = t * 4
-        if (n > 0) {
-          const gr = gR / n; const gg = gG / n; const gb = gB / n
-          const fr = fR / n; const fg = fG / n; const fb = fB / n
-          const wr = wR / n; const wg = wG / n; const wb = wB / n
-          // смешанные цвета (для cube-пути)
-          grassData[t4] = Math.max(0, Math.min(255, Math.round(gr * 255)))
-          grassData[t4 + 1] = Math.max(0, Math.min(255, Math.round(gg * 255)))
-          grassData[t4 + 2] = Math.max(0, Math.min(255, Math.round(gb * 255)))
-          grassData[t4 + 3] = 255
-          foliageData[t4] = Math.max(0, Math.min(255, Math.round(fr * 255)))
-          foliageData[t4 + 1] = Math.max(0, Math.min(255, Math.round(fg * 255)))
-          foliageData[t4 + 2] = Math.max(0, Math.min(255, Math.round(fb * 255)))
-          foliageData[t4 + 3] = 255
-          // множители (для legacy-путей): blended / pure(свой биом)
-          const own = bbBiomeColors(ownId)
-          const writeMul = (data, blended, pure) => {
-            for (let ch = 0; ch < 3; ch++) {
-              const p = Math.max(0.02, pure[ch])
-              const ratio = Math.max(0, Math.min(2, blended[ch] / p))
-              data[t4 + ch] = Math.round(ratio * 127)
-            }
-            data[t4 + 3] = 255
-          }
-          writeMul(mulOpaqueData, [gr, gg, gb], [own[0], own[1], own[2]])
-          writeMul(mulWaterData, [wr, wg, wb], [own[6], own[7], own[8]])
+        if (off <= 0) {
+          const c = bbBiomeColors(ownId)
+          gR = c[0]; gG = c[1]; gB = c[2]
+          fR = c[3]; fG = c[4]; fB = c[5]
+          wR = c[6]; wG = c[7]; wB = c[8]
+          n = 1
         } else {
-          grassData[t4 + 3] = 0
-          foliageData[t4 + 3] = 0
-          mulOpaqueData[t4 + 3] = 0
-          mulWaterData[t4 + 3] = 0
+          const zStart = Math.max(0, row - off)
+          const zEnd = Math.min(MAP_SIZE - 1, row + off)
+          const xStart = Math.max(0, col - off)
+          const xEnd = Math.min(MAP_SIZE - 1, col + off)
+          for (let dz = zStart; dz <= zEnd; dz++) {
+            const base = dz * MAP_SIZE
+            for (let dx = xStart; dx <= xEnd; dx++) {
+              const id = ids[base + dx]
+              if (id < 0) continue
+              const c = bbBiomeColors(id)
+              gR += c[0]; gG += c[1]; gB += c[2]
+              fR += c[3]; fG += c[4]; fB += c[5]
+              wR += c[6]; wG += c[7]; wB += c[8]
+              n++
+            }
+          }
         }
+        if (n <= 0) continue
+        const own = bbBiomeColors(ownId)
+        // blended-карты (средний цвет окрестности)
+        bbWriteTexel(grassData, t4, gR / n, gG / n, gB / n, 255)
+        bbWriteTexel(foliageData, t4, fR / n, fG / n, fB / n, 255)
+        bbWriteTexel(waterData, t4, wR / n, wG / n, wB / n, 255)
+        // pure-карты (цвет СВОЕГО биома — эталон для опознания категории)
+        bbWriteTexel(pureGrassData, t4, own[0], own[1], own[2], 255)
+        bbWriteTexel(pureFoliageData, t4, own[3], own[4], own[5], 255)
+        bbWriteTexel(pureWaterData, t4, own[6], own[7], own[8], 255)
       }
     }
     bbState.texGrass.needsUpdate = true
     bbState.texFoliage.needsUpdate = true
-    bbState.texMulOpaque.needsUpdate = true
-    bbState.texMulWater.needsUpdate = true
+    bbState.texWaterBlended.needsUpdate = true
+    bbState.texPureGrass.needsUpdate = true
+    bbState.texPureFoliage.needsUpdate = true
+    bbState.texPureWater.needsUpdate = true
     bbApplySettingsToMaterials()
     if (!bbState.rebuildLoggedOnce) {
       bbLog(`blend maps built (center ${bbState.mapCenter.x},${bbState.mapCenter.z}, radius ${radius})`)
@@ -663,12 +784,29 @@ function bbFinishRebuild (radius) {
   }
 }
 
+// renderOrigin (floating origin) текущего рендера. GlobalLegacyBuffer хранит
+// свою копию: a_origin = worldOrigin - renderOrigin, значит в шейдере мир =
+// renderOrigin + a_origin + position. Свойство приватное в TS, но существует
+// в рантайме.
+function bbPollRenderOrigin () {
+  try {
+    const cmm = bbState.worldRenderer?.chunkMeshManager
+    const ro = cmm?.globalLegacyBlendBuffer?.renderOrigin ?? cmm?.globalLegacyBuffer?.renderOrigin
+    if (ro && Number.isFinite(ro.x) && Number.isFinite(ro.z)) {
+      bbState.sharedRenderOrigin.x = ro.x
+      bbState.sharedRenderOrigin.y = ro.y
+      bbState.sharedRenderOrigin.z = ro.z
+    }
+  } catch (e) { /* ignore */ }
+}
+
 // Цикл обслуживания: триггеры перестроения + применение настроек
 function bbStartMapLoop () {
   if (bbState.mapTimer) return
   bbState.mapTimer = setInterval(() => {
     try {
       if (bbState.deactivated || !bbState.world) return
+      bbPollRenderOrigin()
       // смена настроек -> применить и перестроить
       const sig = `${bbEnabled()}|${bbRadius()}`
       if (sig !== bbLastSig) {
@@ -907,10 +1045,41 @@ try {
       get radius () { return bbRadius() },
       apply: bbApply,
       cycleRadius: bbCycleRadius,
-      rebuild () { bbState.rebuildQueued = true }
+      rebuild () { bbState.rebuildQueued = true },
+      rebuildNow: bbRebuildSync
     }
     window.biomeBlendApply = bbApply
   }
 } catch (e) { /* ignore */ }
+
+// ============================================================================
+// ЧАСТЬ 9. ХУКИ ДЛЯ АВТОТЕСТОВ (движком не используются)
+// ============================================================================
+
+export function __bbTestHooks () {
+  return {
+    state: bbState,
+    version: BB_VERSION,
+    mapSize: MAP_SIZE,
+    loadTintModel: bbLoadTintModel,
+    buildTintModelFull: bbBuildTintModelFull,
+    createTextures: bbCreateTextures,
+    patchCube: bbPatchCubeMaterial,
+    patchLegacy: bbPatchLegacyMaterial,
+    finishRebuild: bbFinishRebuild,
+    rebuildNow: bbRebuildSync,
+    columnBiome: bbColumnBiome,
+    biomeColors: bbBiomeColors,
+    pollRenderOrigin: bbPollRenderOrigin,
+    enableValue: bbEnableValue,
+    GLSL: {
+      cubeVertexDecl: BB_CUBE_VERTEX_DECL,
+      cubeVertexCompute: BB_CUBE_VERTEX_COMPUTE,
+      cubeFragmentDecl: BB_CUBE_FRAGMENT_DECL,
+      legacyVertexDecl: BB_LEGACY_VERTEX_DECL,
+      legacyVertexCompute: BB_LEGACY_VERTEX_COMPUTE
+    }
+  }
+}
 
 bbLog(`three.js backend loaded (${BB_VERSION})`)
