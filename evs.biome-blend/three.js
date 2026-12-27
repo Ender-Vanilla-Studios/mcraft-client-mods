@@ -1,5 +1,5 @@
 /*
- * evs.biome-blend v0.5.0 — Biome Blend для mcraft (zardoy/minecraft-web-client)
+ * evs.biome-blend v0.6.0 — Biome Blend для mcraft (zardoy/minecraft-web-client)
  *
  * Плавно смешивает биомные цвета на границах биомов:
  *   - трава (grass_block, высокая трава, папоротники, сахарный тростник)
@@ -16,41 +16,38 @@
  *     mod-evs.biome-blend-radius   (0 = без смешивания, 3, 5, 7 = NxN)
  *   Изменения применяются сразу, без перезагрузки мира.
  *
- * ЧТО НОВОГО В v0.5.0 (диагностика "не работает" в v0.4.0):
- *   1. Биомы читаются так же, как сам движок: world.getBiome(МИРОВЫЕ
- *      координаты) — ровно этот вызов использует worldView.ts (updateBiome)
- *      и DebugOverlay.tsx. Незагруженная колонка проверяется заранее через
- *      getColumnAt: иначе getBiome вернул бы 0 (валидный id биома) и
- *      заполнил бы карту мусорным биомом 0.
- *   2. Каждый ребилд карты пишет строку диагностики: центр, радиус,
- *      вкл/выкл, покрытие карты биомами (%), число разных биомов,
- *      источник данных, образец цвета травы в центре карты. По этой строке
- *      сразу видно, какое звено сломано, если блендинг не видно.
- *   3. Сторожевой опрос материалов: движок может пересоздать материал
- *      (render distance, reconnect) — патч накладывается заново.
- *   4. Если блендинг выключен настройками (enabled=false или radius=0) —
- *      явное предупреждение в консоль, а не молчаливое "ничего не меняется".
- *      Внимание: в v0.4.0 radius=0 выключал блендинг молча.
- *   5. Кнопки страницы модов: регистрируются ВСЕ ТРИ (toggleBlend /
- *      cycleRadius / blendStatus) — в v0.4.0 toggleBlend и blendStatus
- *      не были зарегистрированы и кнопки не работали.
+ * ЧТО НОВОГО В v0.6.0 (диагноз "не работает" + белые пятна в v0.5.0):
+ *   ГЛАВНОЕ. Мод красил блендинг НЕ ТЕМИ цветами, которыми рендерит сам
+ *   движок. В логе v0.5.0 это видно буквально: "grass@center #ffffff" —
+ *   в карту блендинга попадал БЕЛЫЙ цвет. Отсюда лоскуты бледной/тёмной
+ *   травы и воды на скриншоте ("рендер по пизде").
+ *   Разбор исходников движка (minecraft-renderer 0.1.157):
+ *     1. Куб-путь (трава/листва) строит палитру из loadedData.tints ВЕРСИИ
+ *        МИРА (1.21.4). При промахе имени биома движок падает на цвет
+ *        PLAINS (getTintIndex: grass:<biome> ?? grass:plains ?? white), а
+ *        мой мод падал на section.default ?? 0xffffff = БЕЛЫЙ (в tints
+ *        1.21.4 поля default НЕТ вовсе). Всякая пещера/высокогорье/новый
+ *        биом = белое пятно в блендинге. Теперь фолбэк: имя -> plains ->
+ *        white — ровно как getTintIndex.
+ *     2. Legacy-путь (вода, крестовые растения) тинтуется из tints,
+ *        ЗАШИТЫХ в сам рендерер: import ... 'minecraft-data/data/pc/
+ *        1.16.2/tints.json' — для ВСЕХ версий, промах -> default секции.
+ *        Мод юзал tints 1.21.4 -> цвета не совпадали с запечённым vColor.
+ *        Теперь в мод ВШИТЫ tints 1.16.2 (те же данные, что импортирует
+ *        движок), фолбэк: имя -> default секции.
+ *     3. Семплинг биомов шёл на фикс. высоте y=80: в холмах/горах y=80
+ *        попадает ВНУТРЬ рельефа -> пещерные биомы (lush_caves и пр.) ->
+ *        белые пятна на возвышенностях. Теперь: world.getHeight (если
+ *        есть) -> y поверхности; иначе перебор высот с отбрасыванием
+ *        пещерных биомов.
+ *     4. Диагностика ребилда расширена: промахи имён, источник высоты,
+ *        образцы цветов куб-пути и legacy-воды. По одной строке видно
+ *        любое расхождение с движком.
  *
- * ИСТОРИЯ: что исправлено в v0.4.0 (причина "рендер по пизде" в v0.3.0):
- *   1. Множитель цвета в legacy-пути кодировался как ratio*127, а шейдер
- *      читал его как ratio*255 -> вся вода и растения темнели вдвое,
- *      вода под туманом превращалась в серую сталь. Убрано совсем.
- *   2. В blend-буфер legacy-пути попадает не только вода, но и листва/стекло/
- *      лёд (mesher-shared models.ts: semiTransparent -> blend bucket).
- *      В v0.3.0 ко ВСЕМУ blend-буферу применялся множитель ВОДЫ -> листья
- *      перекрашивались водным цветом. Теперь категория (трава/листва/вода)
- *      определяется по цвету вершины: мешер запекает tint*скаляр, поэтому
- *      чистый цвет биома опознаётся точно, и к листве применяется листвяной
- *      множитель, к воде — водный, к стеклу (серый цвет) — ничего.
- *   3. Не учитывался renderOrigin (floating origin): a_origin + position в
- *      global-буфере — это позиция МИРУС renderOrigin (GlobalLegacyBuffer
- *      пишет a_origin = sectionOrigin - renderOrigin). Теперь renderOrigin
- *      передаётся в шейдер отдельным uniform и карта семплится правильно
- *      даже после дальних переходов по миру.
+ * ИСТОРИЯ: v0.5.0 (жизненный цикл, наблюдатели, диагностика);
+ *          v0.4.0 (фиксы двойной обёртки uniform, ratio 127/255,
+ *          категории по цвету вершины, renderOrigin); v0.3.0/v0.2.0 —
+ *          первые рабочие версии.
  *
  * Опционально (в JSON-манифест мода можно добавить кнопку на странице модов):
  *   "actionsMain": { "cycleRadius": { "label": "Cycle blend radius" } }
@@ -62,7 +59,7 @@
 // ============================================================================
 
 const BB_MOD_ID = 'evs.biome-blend'
-const BB_VERSION = 'v0.5.0'
+const BB_VERSION = 'v0.6.0'
 const bbKey = n => `mod-${BB_MOD_ID}-${n}`
 
 const bbLog = (...args) => console.log('[biome-blend]', ...args)
@@ -113,10 +110,77 @@ bbRegisterSettings()
 // Состояние для наблюдателя и внешнего управления
 let bbLastSig = `${bbEnabled()}|${bbRadius()}`
 
-// export ниже (ES module). Все хуки объявлены как function declarations.
+// ============================================================================
+// ЧАСТЬ 2. TINTS 1.16.2 — ТОЧНАЯ КОПИЯ ДАННЫХ ДВИЖКА
+// ============================================================================
+// Движок для legacy-пути (вода/крестовые растения) использует tints,
+// зашитые в minecraft-renderer на этапе сборки:
+//   render-from-wasm.ts:37  import tintsJson from 'minecraft-data/minecraft-
+//                           data/data/pc/1.16.2/tints.json'
+//   models.ts:77            require('minecraft-data/minecraft-data/data/pc/
+//                           1.16.2/tints.json')
+// Промах имени -> Proxy возвращает default секции (prepareTints).
+// Ниже — те же данные (minecraft-data 1.16.2), компактно. Формат:
+//   [ 'биом,биом,...', цвет ]  — порядок и дубликаты сохранены (у swamp в
+//   grass два вхождения, позднее перекрывает раннее — как Map.set в движке).
+
+const BB_TINTS_1162 = {
+  grass: {
+    def: 7979098,
+    data: [
+      ['badlands,badlands_plateau,eroded_badlands,modified_badlands_plateau,modified_wooded_badlands_plateau,wooded_badlands_plateau', 9470285],
+      ['desert,desert_hills,desert_lakes,savanna,savanna_plateau,shattered_savanna,shattered_savanna_plateau,nether_wastes,soul_sand_valley,crimson_forest,warped_forest,basalt_deltas', 12564309],
+      ['jungle,jungle_hills,modified_jungle,bamboo_jungle,bamboo_jungle_hills', 5884220],
+      ['jungle_edge,modified_jungle_edge', 6604607],
+      ['forest,flower_forest,wooded_hills', 7979098],
+      ['birch_forest,birch_forest_hills,tall_birch_forest,tall_birch_hills', 8960871],
+      ['dark_forest,dark_forest_hills', 5274162],
+      ['swamp,swamp_hills', 6975545],
+      ['swamp,swamp_hills', 5011004],
+      ['plains,sunflower_plains,beach', 9551193],
+      ['ocean,deep_ocean,warm_ocean,deep_warm_ocean,lukewarm_ocean,deep_lukewarm_ocean,cold_ocean,deep_cold_ocean,deep_frozen_ocean,river,the_end,small_end_islands,end_barrens,end_midlands,end_highlands,the_void', 9353585],
+      ['mushroom_fields,mushroom_field_shore', 5622079],
+      ['mountains,mountain_edge,gravelly_mountains,modified_gravelly_mountains,wooded_mountains,stone_shore', 9090697],
+      ['snowy_beach', 8631699],
+      ['giant_tree_taiga,giant_tree_taiga_hills', 8829055],
+      ['taiga,taiga_hills,taiga_mountains,giant_spruce_taiga,giant_spruce_taiga_hills', 8828803],
+      ['snowy_tundra,snowy_mountains,ice_spikes,snowy_taiga,snowy_taiga_hills,snowy_taiga_mountains,frozen_ocean,frozen_river', 8434839]
+    ]
+  },
+  foliage: {
+    def: 5877296,
+    data: [
+      ['badlands,badlands_plateau,eroded_badlands,modified_badlands_plateau,modified_wooded_badlands_plateau,wooded_badlands_plateau', 10387789],
+      ['desert,desert_hills,desert_lakes,savanna,savanna_plateau,shattered_savanna,shattered_savanna_plateau,nether_wastes,soul_sand_valley,crimson_forest,warped_forest,basalt_deltas', 11445290],
+      ['jungle,jungle_hills,modified_jungle,bamboo_jungle,bamboo_jungle_hills', 3193611],
+      ['jungle_edge,modified_jungle_edge', 4110351],
+      ['forest,flower_forest,wooded_hills,dark_forest,dark_forest_hills', 5877296],
+      ['birch_forest,birch_forest_hills,tall_birch_forest,tall_birch_hills', 7055681],
+      ['swamp,swamp_hills', 6975545],
+      ['plains,sunflower_plains,beach', 7842607],
+      ['ocean,deep_ocean,warm_ocean,deep_warm_ocean,lukewarm_ocean,deep_lukewarm_ocean,cold_ocean,deep_cold_ocean,deep_frozen_ocean,river,the_end,small_end_islands,end_barrens,end_midlands,end_highlands,the_void', 7448397],
+      ['mushroom_fields,mushroom_field_shore', 2865935],
+      ['mountains,mountain_edge,gravelly_mountains,modified_gravelly_mountains,wooded_mountains,stone_shore', 7185259],
+      ['snowy_beach', 6595192],
+      ['giant_tree_taiga,giant_tree_taiga_hills', 6858079],
+      ['taiga,taiga_hills,taiga_mountains,giant_spruce_taiga,giant_spruce_taiga_hills', 6857828],
+      ['snowy_tundra,snowy_mountains,ice_spikes,snowy_taiga,snowy_taiga_hills,snowy_taiga_mountains,frozen_ocean,frozen_river', 6332795]
+    ]
+  },
+  water: {
+    def: 4159204,
+    data: [
+      ['cold_ocean,deep_cold_ocean', 4020182],
+      ['frozen_ocean,deep_frozen_ocean,frozen_river', 3750089],
+      ['lukewarm_ocean,deep_lukewarm_ocean', 4566514],
+      ['swamp,swamp_hills', 6388580],
+      ['warm_ocean,deep_warm_ocean', 4445678]
+    ]
+  }
+}
 
 // ============================================================================
-// ЧАСТЬ 2. ОБЩЕЕ СОСТОЯНИЕ РЕНДЕРИНГ-ЧАСТИ
+// ЧАСТЬ 3. ОБЩЕЕ СОСТОЯНИЕ РЕНДЕРИНГ-ЧАСТИ
 // ============================================================================
 
 const MAP_SIZE = 256 // размер карты смешивания в блоках (texel = 1 блок)
@@ -134,13 +198,15 @@ const bbState = {
   matLegacyBlend: null,
   attachDoneLogged: false,
   // textures / data
-  texGrass: null, // blended grass RGB (cube + legacy blend map)
-  texFoliage: null, // blended foliage RGB (cube + legacy blend map)
-  texWaterBlended: null, // blended water RGB (legacy)
-  texPureGrass: null, // чистый цвет травы СВОЕГО биома (legacy: опознание категории)
-  texPureFoliage: null, // чистый цвет листвы своего биома (legacy)
-  texPureWater: null, // чистый цвет воды своего биома (legacy)
-  texTintCat: null,
+  texCubeGrass: null, // СМЕШАННЫЙ цвет травы, палитра куб-пути (loadedData, версия мира)
+  texCubeFoliage: null, // СМЕШАННЫЙ цвет листвы, палитра куб-пути
+  texLegBlendGrass: null, // СМЕШАННЫЙ цвет травы legacy-пути (tints 1.16.2 движка)
+  texLegBlendFoliage: null, // СМЕШАННЫЙ цвет листвы legacy-пути
+  texLegBlendWater: null, // СМЕШАННЫЙ цвет воды legacy-пути
+  texLegPureGrass: null, // ЧИСТЫЙ цвет травы СВОЕГО биома (эталон опознания категории)
+  texLegPureFoliage: null, // ЧИСТЫЙ цвет листвы своего биома (legacy)
+  texLegPureWater: null, // ЧИСТЫЙ цвет воды своего биома (legacy)
+  texTintCat: null, // категория индекса палитры куба (R-канал)
   biomeIds: null, // Int16Array, -1 = неизвестно
   mapCenter: { x: 0, z: 0 },
   mapOrigin: { x: -128, z: -128 }, // мировые координаты texel (0,0)
@@ -148,80 +214,160 @@ const bbState = {
   sharedRenderOrigin: { x: 0, y: 0, z: 0 }, // общий объект u_bbRenderOrigin (floating origin рендера)
   // tint model
   catOf: null, // Uint8Array(256): 0 нет, 1 grass, 2 foliage, 3 constant, 4 redstone
-  colorCache: new Map(), // biomeId -> Float32Array(9): grass rgb, foliage rgb, water rgb
+  palette: null, // { entries, catToIndex } — реплика палитры движка (см. bbBuildTintModelFull)
+  colorCache: new Map(), // biomeId -> Float32Array(15), см. bbBiomeColors
+  legacyTints: null, // { grass: {map, def}, foliage: {...}, water: {...} } — источник legacy-пути (1.16.2)
+  cubeTintsReady: false,
+  cubeFailed: false, // окончательный отказ куб-патча (якоря/палитра) — не ретраить
+  cubeSkipWarned: false,
+  missNames: new Set(), // имена биомов, промахнувшиеся в палитре куб-пути (за ребилд)
+  // surface probing
+  surfaceStats: { height: 0, fixed: 0, caveSkipped: 0, source: '-' },
   // loops
   pollTimer: null,
   mapTimer: null,
   rebuildQueued: false,
   rebuilding: false,
-  rebuildLoggedOnce: false,
+  rebuildLoggedCount: 0,
   lastChunkCount: -1,
   chunkStableSince: 0,
   radiusApplied: null,
   lastCenter: { x: 0, z: 0 },
   deactivated: false,
   activeLogged: false,
+  actionsRegistered: false,
   warnedOff: null
 }
 
-// Данные tints (из window.loadedData = MinecraftData(version), выставляется движком в connect.ts)
-let bbBiomeNameById = []
-let bbTintMaps = null // { grass: Map, foliage: Map, water: Map, grassDef, foliageDef, waterDef }
+// Биомы, в которых getBiome на фикс. высоте чаще всего означает "пробили
+// рельеф насквозь". При переборе высот такие биомы пропускаем, если есть
+// куда идти (1.18+ 3D-биомы; в старых версиях этих имён просто нет).
+const BB_CAVE_BIOMES = new Set(['lush_caves', 'dripstone_caves', 'deep_dark'])
 
-function bbLoadTintModel () {
-  if (bbTintMaps) return true
+// ============================================================================
+// ЧАСТЬ 4. ИСТОЧНИКИ ЦВЕТОВ (паритет с движком)
+// ============================================================================
+// Куб-путь: палитра движка = TintPalette.fromTintsData(globalThis.loadedData.tints),
+// резолвинг = getTintIndex: `grass:${biome}` ?? `grass:plains` ?? 0 (white).
+// Мы НЕ парсим tints по-своему: bbBuildTintModelFull повторяет fromTintsData
+// шаг-в-шаг на ТЕХ ЖЕ данных и хранит catToIndex -> entries, а self-check
+// сверяет entries с реальной u_tintPalette движка. Так паритет держится
+// даже если рантаймные tints отличаются от эталонных (нули/кастом).
+// Legacy-путь: tints 1.16.2 (см. BB_TINTS_1162): `tints.grass[biome]` ->
+// Proxy-промах -> default секции; biome по умолчанию 'plains'
+// (render-from-wasm.ts: liquidQueue biome: biome || 'plains').
+
+function bbLoadTintSources () {
   let data = null
   try {
     data = (typeof window !== 'undefined' && window.loadedData) || globalThis.loadedData || null
   } catch (e) { /* ignore */ }
-  const tints = data?.tints
-  if (!tints) return false
+  if (!data?.tints || !data?.biomes) return false
   try {
-    const buildMap = section => {
+    const toGl = tint => [((tint >> 16) & 255) / 255, ((tint >> 8) & 255) / 255, (tint & 255) / 255]
+    // --- legacy-путь: зашитые tints 1.16.2 (как prepareTints/Proxy) ---
+    const buildLegacy = section => {
       const map = new Map()
-      let def = [1, 1, 1]
-      const toGl = tint => [((tint >> 16) & 255) / 255, ((tint >> 8) & 255) / 255, (tint & 255) / 255]
-      if (section) {
-        def = toGl(section.default ?? 0xffffff)
-        for (const { keys, color } of section.data ?? []) {
-          const c = toGl(color)
-          for (const k of keys) map.set(k, c)
-        }
+      for (const [keysStr, color] of section.data) {
+        const c = toGl(color)
+        for (const k of keysStr.split(',')) map.set(k, c)
       }
-      return { map, def }
+      return { map, def: toGl(section.def) }
     }
-    const grass = buildMap(tints.grass)
-    const foliage = buildMap(tints.foliage)
-    const water = buildMap(tints.water)
-    bbTintMaps = {
-      grass: grass.map, grassDef: grass.def,
-      foliage: foliage.map, foliageDef: foliage.def,
-      water: water.map, waterDef: water.def
+    bbState.legacyTints = {
+      grass: buildLegacy(BB_TINTS_1162.grass),
+      foliage: buildLegacy(BB_TINTS_1162.foliage),
+      water: buildLegacy(BB_TINTS_1162.water)
     }
-    bbBiomeNameById = Array.isArray(data.biomes) ? data.biomes : []
-    return true
+    // --- биомы: id -> имя (с ремонтом оптимизированного формата) ---
+    let biomes = data.biomes
+    if (!Array.isArray(biomes) && biomes && typeof biomes === 'object') {
+      const arr = []
+      for (const v of Object.values(biomes)) {
+        if (typeof v === 'string') { arr.push({ name: v }); continue }
+        const id = typeof v?.id === 'number' ? v.id : (typeof v?.protocol_id === 'number' ? v.protocol_id : null)
+        if (id !== null && id >= 0) arr[id] = typeof v === 'object' ? v : { name: String(v) }
+      }
+      biomes = arr
+    }
+    if (Array.isArray(biomes)) {
+      // элементы-строки тоже валидны
+      bbBiomeNameById = biomes.map(e => (typeof e === 'string' ? { name: e } : e))
+    } else {
+      bbBiomeNameById = []
+    }
+    return bbBiomeNameById.length > 0
   } catch (e) {
-    bbWarn('failed to parse tints data', e)
+    bbWarn('failed to load tint sources', e)
     return false
   }
 }
 
-// Цвета биома по id (кэшируются). Возвращает Float32Array(9):
-// [grassR, grassG, grassB, foliageR, foliageG, foliageB, waterR, waterG, waterB]
+// Данные biomes (из window.loadedData = MinecraftData(version))
+let bbBiomeNameById = []
+
+function bbBiomeName (id) {
+  const entry = bbBiomeNameById[id]
+  const raw = entry?.name ?? (typeof entry === 'string' ? entry : null)
+  return raw ? String(raw).replace(/^minecraft:/, '') : null
+}
+
+// Цвета куб-пути: резолвим через реплику палитры движка — паритет
+// getTintIndex: `grass:${biome}` ?? `grass:plains` ?? 0 (white).
+// ВАЖНО: если в рантаймных tints цвет биома 0 (чёрный) — движок и покажет
+// чёрный; мы блендим РОВНО то, что рендерит движок (паритет, не правка).
+function bbCubeColor (kind, name) {
+  const pal = bbState.palette
+  if (!pal) return [1, 1, 1]
+  const idx = (name && pal.catToIndex.get(`${kind}:${name}`)) ?? pal.catToIndex.get(`${kind}:plains`)
+  if (idx === undefined) {
+    // движок: ?? 0 -> entries[0] = белый
+    if (name) bbState.missNames.add(name)
+    const e0 = pal.entries[0]
+    return [e0.r, e0.g, e0.b]
+  }
+  const e = pal.entries[idx]
+  return [e.r, e.g, e.b]
+}
+
+// Цвета legacy-пути: имя -> default секции (паритет Proxy prepareTints)
+function bbLegacyColor (kind, name) {
+  const src = bbState.legacyTints[kind]
+  if (name) {
+    const c = src.map.get(name)
+    if (c) return c
+  }
+  return src.def
+}
+
+// Цвета биома по id (кэшируются). Возвращает Float32Array(15):
+//   [0..2]  куб-путь: трава       (loadedData tints, имя -> plains -> white)
+//   [3..5]  куб-путь: листва      (там же)
+//   [6..8]  legacy: трава         (tints 1.16.2, имя -> default)
+//   [9..11] legacy: листва        (там же)
+//   [12..14] legacy: вода         (там же)
 function bbBiomeColors (id) {
   const cached = bbState.colorCache.get(id)
   if (cached) return cached
-  const name = bbBiomeNameById[id]?.name
-  const g = (name && bbTintMaps.grass.get(name)) || bbTintMaps.grassDef
-  const f = (name && bbTintMaps.foliage.get(name)) || bbTintMaps.foliageDef
-  const w = (name && bbTintMaps.water.get(name)) || bbTintMaps.waterDef
-  const arr = new Float32Array([g[0], g[1], g[2], f[0], f[1], f[2], w[0], w[1], w[2]])
+  const name = bbBiomeName(id)
+  const g = bbCubeColor('grass', name)
+  const f = bbCubeColor('foliage', name)
+  const lg = bbLegacyColor('grass', name)
+  const lf = bbLegacyColor('foliage', name)
+  const lw = bbLegacyColor('water', name)
+  const arr = new Float32Array([
+    g[0], g[1], g[2],
+    f[0], f[1], f[2],
+    lg[0], lg[1], lg[2],
+    lf[0], lf[1], lf[2],
+    lw[0], lw[1], lw[2]
+  ])
   bbState.colorCache.set(id, arr)
   return arr
 }
 
 // ============================================================================
-// ЧАСТЬ 3. ТЕКСТУРЫ
+// ЧАСТЬ 5. ТЕКСТУРЫ
 // ============================================================================
 
 function bbMakeDataTexture (w, h) {
@@ -239,13 +385,15 @@ function bbMakeDataTexture (w, h) {
 }
 
 function bbCreateTextures () {
-  if (bbState.texGrass) return
-  bbState.texGrass = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
-  bbState.texFoliage = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
-  bbState.texWaterBlended = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
-  bbState.texPureGrass = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
-  bbState.texPureFoliage = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
-  bbState.texPureWater = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  if (bbState.texCubeGrass) return
+  bbState.texCubeGrass = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texCubeFoliage = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texLegBlendGrass = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texLegBlendFoliage = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texLegBlendWater = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texLegPureGrass = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texLegPureFoliage = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
+  bbState.texLegPureWater = bbMakeDataTexture(MAP_SIZE, MAP_SIZE)
   bbState.texTintCat = bbMakeDataTexture(256, 1)
   // категория индекса палитры в R-канале
   const catData = bbState.texTintCat.image.data
@@ -260,7 +408,7 @@ function bbCreateTextures () {
 }
 
 // ============================================================================
-// ЧАСТЬ 4. GLSL-ПАТЧИ
+// ЧАСТЬ 6. GLSL-ПАТЧИ
 // ============================================================================
 
 // --- Cube-путь (opaque кубы: трава-блок, листва-блок и т.д.) -----------------
@@ -412,6 +560,8 @@ function bbEnableValue () {
 }
 
 // Проверка: совпадает ли наша реплика палитры с реальной палитрой движка
+// (палитра куба строится движком из ТОГО ЖЕ loadedData.tints — расхождение
+// означало бы, что данные версия-специфичные и реплика устарела)
 function bbSelfCheckPalette (mat) {
   try {
     const tex = mat.uniforms?.u_tintPalette?.value
@@ -440,7 +590,11 @@ function bbSelfCheckPalette (mat) {
 // Заполняется при построении категорий (см. bbBuildTintModelFull)
 let bbPaletteEntriesForCheck = null
 
-// Полная реплика палитры (цвета + категории) — для самопроверки и LUT
+// Полная реплика палитры движка (цвета + категории + ключи). Повторяет
+// TintPalette.fromTintsData ШАГ-В-ШАГ (тот же порядок add, тот же дедуп
+// по цвету) на ТЕХ ЖЕ loadedData.tints — поэтому catToIndex/entries
+// совпадают с рантаймной палитрой движка (проверяется self-check'ом).
+// Возвращает { catOf, entries, catToIndex }.
 function bbBuildTintModelFull (tints) {
   const entries = [{ r: 1, g: 1, b: 1 }]
   const colorToIndex = new Map()
@@ -498,31 +652,45 @@ function bbBuildTintModelFull (tints) {
     add(d[0], d[1], d[2], 'constant', 'default', 3)
   }
   bbPaletteEntriesForCheck = entries
-  return catOf
+  return { catOf, entries, catToIndex }
 }
 
 // ============================================================================
-// ЧАСТЬ 5. ПАТЧИНГ МАТЕРИАЛОВ
+// ЧАСТЬ 7. ПАТЧИНГ МАТЕРИАЛОВ
 // ============================================================================
 
 function bbPatchCubeMaterial (mat) {
   try {
+    // окончательный отказ — не ретраим (иначе спам каждые 250 мс)
+    if (bbState.cubeFailed) return false
+    // Куб-путь без loadedData.tints не имеет смысла: движок строит палитру
+    // из тех же данных (если их нет, движок сам отключает shader cubes)
+    if (!bbState.cubeTintsReady) {
+      if (!bbState.cubeSkipWarned) {
+        bbState.cubeSkipWarned = true
+        bbWarn('cube tint sources not ready — cube patch skipped (legacy path will still blend)')
+      }
+      return false
+    }
     const vs = String(mat.vertexShader || '')
     const fs = String(mat.fragmentShader || '')
     const vAnchor = 'vec3 facePos = BASE[faceId] + u * DU[faceId] + v * DV[faceId];'
     const fAnchor = 'vec3 tint = texelFetch(u_tintPalette, ivec2(v_tintIndex, 0), 0).rgb;'
     if (!vs.includes(vAnchor) || !fs.includes(fAnchor)) {
+      bbState.cubeFailed = true
       bbWarn('cube shader anchors not found (renderer version changed?) — cube patch skipped')
       return false
     }
     const newVs = bbInsertBeforeMain(vs, BB_CUBE_VERTEX_DECL)
     if (!newVs) {
+      bbState.cubeFailed = true
       bbWarn('cube vertex: main() not found — skip')
       return false
     }
     mat.vertexShader = newVs.replace(vAnchor, vAnchor + '\n' + BB_CUBE_VERTEX_COMPUTE)
     const newFs = bbInsertBeforeMain(fs, BB_CUBE_FRAGMENT_DECL)
     if (!newFs) {
+      bbState.cubeFailed = true
       bbWarn('cube fragment: main() not found — skip')
       return false
     }
@@ -535,8 +703,8 @@ function bbPatchCubeMaterial (mat) {
     // экране зависал недорисованный кадр: земля есть, вода и растения
     // исчезли. Это и было "рендер по пизде".
     bbAddUniforms(mat, {
-      u_bbGrassMap: bbState.texGrass,
-      u_bbFoliageMap: bbState.texFoliage,
+      u_bbGrassMap: bbState.texCubeGrass,
+      u_bbFoliageMap: bbState.texCubeFoliage,
       u_bbTintCat: bbState.texTintCat,
       u_bbMapOrigin: bbState.sharedOriginUniform,
       u_bbMapSize: MAP_SIZE,
@@ -549,12 +717,14 @@ function bbPatchCubeMaterial (mat) {
       mat.vertexShader = vs
       mat.fragmentShader = fs
       mat.needsUpdate = true
+      bbState.cubeFailed = true
       return false
     }
     bbState.matCube = mat
-    bbLog('cube shader patched, biome blending active')
+    bbLog('cube shader patched (palette: loadedData, версия мира)')
     return true
   } catch (e) {
+    bbState.cubeFailed = true
     bbWarn('cube material patch failed', e)
     return false
   }
@@ -576,12 +746,12 @@ function bbPatchLegacyMaterial (mat, kind) {
     mat.vertexShader = newVs.replace(anchor, anchor + '\n' + BB_LEGACY_VERTEX_COMPUTE)
     // голые значения — обёртку в { value } делает bbAddUniforms (см. куб выше)
     bbAddUniforms(mat, {
-      u_bbPureGrass: bbState.texPureGrass,
-      u_bbPureFoliage: bbState.texPureFoliage,
-      u_bbPureWater: bbState.texPureWater,
-      u_bbBlendGrass: bbState.texGrass,
-      u_bbBlendFoliage: bbState.texFoliage,
-      u_bbBlendWater: bbState.texWaterBlended,
+      u_bbPureGrass: bbState.texLegPureGrass,
+      u_bbPureFoliage: bbState.texLegPureFoliage,
+      u_bbPureWater: bbState.texLegPureWater,
+      u_bbBlendGrass: bbState.texLegBlendGrass,
+      u_bbBlendFoliage: bbState.texLegBlendFoliage,
+      u_bbBlendWater: bbState.texLegBlendWater,
       u_bbMapOrigin: bbState.sharedOriginUniform,
       u_bbRenderOrigin: bbState.sharedRenderOrigin,
       u_bbMapSize: MAP_SIZE,
@@ -590,7 +760,7 @@ function bbPatchLegacyMaterial (mat, kind) {
     mat.needsUpdate = true
     if (kind === 'blend') bbState.matLegacyBlend = mat
     else bbState.matLegacyOpaque = mat
-    bbLog('legacy shader patched (global buffer)')
+    bbLog('legacy shader patched (global buffer, palette: engine 1.16.2 tints)')
     return true
   } catch (e) {
     bbWarn(`legacy material (${kind}) patch failed`, e)
@@ -609,7 +779,7 @@ function bbApplySettingsToMaterials () {
 }
 
 // ============================================================================
-// ЧАСТЬ 6. ПОСТРОЕНИЕ КАРТ СМЕШИВАНИЯ (CPU)
+// ЧАСТЬ 8. ПОСТРОЕНИЕ КАРТ СМЕШИВАНИЯ (CPU)
 // ============================================================================
 
 function bbGetCenter () {
@@ -629,48 +799,73 @@ function bbGetCenter () {
 // Источник биомов последнего ребилда (диагностика в логе)
 const bbBiomeSrc = { world: 0, column: 0 }
 
-// Высота семплирования биома: 80 — выше поверхности в большинстве биомов.
-// Рендерер сам читает биом через world.getBiome(pos) с МИРОВЫМИ координатами
-// (renderer worldView.ts updateBiome; DebugOverlay.tsx: bot.world.getBiome),
-// prismarine-world конвертирует их в локальные сам (worldsync.js).
-const BB_SAMPLE_Y = 80
+// Высота семплирования. Рендерер сам читает биом через getBiome с МИРОВЫМИ
+// координатами (worldView.ts updateBiome), у 1.18+ биомы 3D. На фикс.
+// высоте y=80 в холмах/горах getBiome возвращает ПЕЩЕРНЫЙ биом — это дало
+// белые пятна v0.5.0. Теперь: getHeight(x, z) (если мир его даёт) ->
+// поверхность; иначе перебор кандидатов с отбрасыванием пещерных биомов.
+const BB_FALLBACK_YS = [80, 96, 64, 40]
+
+function bbProbeYs (wx, wz) {
+  const world = bbState.world
+  try {
+    if (typeof world?.getHeight === 'function') {
+      const h = world.getHeight(wx, wz)
+      if (typeof h === 'number' && Number.isFinite(h) && h >= 0 && h <= 512) {
+        return [Math.min(h + 1, 500), h]
+      }
+    }
+  } catch (e) { /* getHeight недоступен или бросил — fallback ниже */ }
+  return BB_FALLBACK_YS
+}
 
 function bbColumnBiome (wx, wz) {
   const world = bbState.world
   if (!world) return -1
+  const ys = bbProbeYs(wx, wz)
+  let firstValid = -1
   try {
-    const probe = { x: wx, y: BB_SAMPLE_Y, z: wz }
-    // Незагруженная колонка -> тексел остаётся ванильным (alpha 0).
-    // Проверяем ДО getBiome: у незагруженной колонки getBiome вернёт 0 —
-    // это валидный id биома, он испортил бы карту.
-    const col = typeof world.getColumnAt === 'function' ? world.getColumnAt(probe) : null
-    if (!col) return -1
-    // Способ 1 (движковый): world.getBiome с мировыми координатами
-    if (typeof world.getBiome === 'function') {
-      try {
-        const id = world.getBiome(probe)
-        if (typeof id === 'number' && id >= 0) {
-          bbBiomeSrc.world++
-          return id
-        }
-      } catch (e) { /* способ 2 ниже */ }
-    }
-    // Способ 2: column.getBiome — локальные x/z (0..15), абсолютный y
-    if (typeof col.getBiome === 'function') {
-      const lx = ((wx % 16) + 16) % 16
-      const lz = ((wz % 16) + 16) % 16
-      for (const y of [BB_SAMPLE_Y, 4, 0]) {
+    for (const y of ys) {
+      const probe = { x: wx, y, z: wz }
+      // Незагруженная колонка -> тексел остаётся ванильным (alpha 0).
+      // Проверяем ДО getBiome: у незагруженной колонки getBiome вернёт 0 —
+      // это валидный id биома, он испортил бы карту.
+      const col = typeof world.getColumnAt === 'function' ? world.getColumnAt(probe) : null
+      if (!col) return firstValid
+      // Способ 1 (движковый): world.getBiome с мировыми координатами
+      let id = -1
+      if (typeof world.getBiome === 'function') {
         try {
-          const id = col.getBiome({ x: lx, y, z: lz })
-          if (typeof id === 'number' && id >= 0) {
-            bbBiomeSrc.column++
-            return id
+          const v = world.getBiome(probe)
+          if (typeof v === 'number' && v >= 0) {
+            bbBiomeSrc.world++
+            id = v
           }
-        } catch (e) { /* пробуем другую высоту */ }
+        } catch (e) { /* способ 2 ниже */ }
       }
+      // Способ 2: column.getBiome — локальные x/z (0..15), абсолютный y
+      if (id < 0 && typeof col.getBiome === 'function') {
+        const lx = ((wx % 16) + 16) % 16
+        const lz = ((wz % 16) + 16) % 16
+        for (const py of [y, 4, 0]) {
+          try {
+            const v = col.getBiome({ x: lx, y: py, z: lz })
+            if (typeof v === 'number' && v >= 0) {
+              bbBiomeSrc.column++
+              id = v
+              break
+            }
+          } catch (e) { /* пробуем другую высоту */ }
+        }
+      }
+      if (id < 0) continue
+      if (firstValid < 0) firstValid = id
+      // пещерный биом на фикс. высоте = пробили рельеф; есть куда идти выше
+      if (!BB_CAVE_BIOMES.has(bbBiomeName(id) ?? '')) return id
+      bbState.surfaceStats.caveSkipped++
     }
   } catch (e) { /* чанк не загружен */ }
-  return -1
+  return firstValid
 }
 
 // Синхронное перестроение (тесты и отладка через window.biomeBlend.rebuildNow)
@@ -690,6 +885,7 @@ function bbRebuildSync () {
     bbState.biomeIds.fill(-1)
     bbBiomeSrc.world = 0
     bbBiomeSrc.column = 0
+    bbState.missNames.clear()
     const ids = bbState.biomeIds
     for (let row = 0; row < MAP_SIZE; row++) {
       const wz = z0 + row
@@ -720,6 +916,7 @@ function bbStartRebuild () {
   bbState.biomeIds.fill(-1)
   bbBiomeSrc.world = 0
   bbBiomeSrc.column = 0
+  bbState.missNames.clear()
 
   const ids = bbState.biomeIds
   let row = 0
@@ -753,15 +950,23 @@ function bbWriteTexel (data, t4, r, g, b, a) {
   data[t4 + 3] = a
 }
 
+const bbHexAt = (data, row, col) => {
+  const s4 = (row * MAP_SIZE + col) * 4
+  if (data[s4 + 3] === 0) return 'unknown'
+  return '#' + [data[s4], data[s4 + 1], data[s4 + 2]].map(v => Number(v).toString(16).padStart(2, '0')).join('')
+}
+
 function bbFinishRebuild (radius) {
   try {
     const ids = bbState.biomeIds
-    const grassData = bbState.texGrass.image.data // blended grass
-    const foliageData = bbState.texFoliage.image.data // blended foliage
-    const waterData = bbState.texWaterBlended.image.data // blended water
-    const pureGrassData = bbState.texPureGrass.image.data
-    const pureFoliageData = bbState.texPureFoliage.image.data
-    const pureWaterData = bbState.texPureWater.image.data
+    const cubeGrass = bbState.texCubeGrass.image.data
+    const cubeFoliage = bbState.texCubeFoliage.image.data
+    const legBlendGrass = bbState.texLegBlendGrass.image.data
+    const legBlendFoliage = bbState.texLegBlendFoliage.image.data
+    const legBlendWater = bbState.texLegBlendWater.image.data
+    const legPureGrass = bbState.texLegPureGrass.image.data
+    const legPureFoliage = bbState.texLegPureFoliage.image.data
+    const legPureWater = bbState.texLegPureWater.image.data
     const off = Math.floor(radius / 2)
 
     let knownTexels = 0
@@ -772,25 +977,18 @@ function bbFinishRebuild (radius) {
         const ownId = ids[t]
         if (ownId < 0) {
           // texel без данных: alpha 0 — шейдер оставляет ванильный цвет
-          bbWriteTexel(grassData, t4, 0, 0, 0, 0)
-          bbWriteTexel(foliageData, t4, 0, 0, 0, 0)
-          bbWriteTexel(waterData, t4, 0, 0, 0, 0)
-          bbWriteTexel(pureGrassData, t4, 0, 0, 0, 0)
-          bbWriteTexel(pureFoliageData, t4, 0, 0, 0, 0)
-          bbWriteTexel(pureWaterData, t4, 0, 0, 0, 0)
+          for (const d of [cubeGrass, cubeFoliage, legBlendGrass, legBlendFoliage, legBlendWater, legPureGrass, legPureFoliage, legPureWater]) {
+            bbWriteTexel(d, t4, 0, 0, 0, 0)
+          }
           continue
         }
         knownTexels++
         // среднее по NxN-окрестности (только известные биомы)
-        let gR = 0; let gG = 0; let gB = 0
-        let fR = 0; let fG = 0; let fB = 0
-        let wR = 0; let wG = 0; let wB = 0
+        const acc = new Float64Array(15)
         let n = 0
         if (off <= 0) {
           const c = bbBiomeColors(ownId)
-          gR = c[0]; gG = c[1]; gB = c[2]
-          fR = c[3]; fG = c[4]; fB = c[5]
-          wR = c[6]; wG = c[7]; wB = c[8]
+          for (let i = 0; i < 15; i++) acc[i] = c[i]
           n = 1
         } else {
           const zStart = Math.max(0, row - off)
@@ -803,9 +1001,7 @@ function bbFinishRebuild (radius) {
               const id = ids[base + dx]
               if (id < 0) continue
               const c = bbBiomeColors(id)
-              gR += c[0]; gG += c[1]; gB += c[2]
-              fR += c[3]; fG += c[4]; fB += c[5]
-              wR += c[6]; wG += c[7]; wB += c[8]
+              for (let i = 0; i < 15; i++) acc[i] += c[i]
               n++
             }
           }
@@ -813,40 +1009,61 @@ function bbFinishRebuild (radius) {
         if (n <= 0) continue
         const own = bbBiomeColors(ownId)
         // blended-карты (средний цвет окрестности)
-        bbWriteTexel(grassData, t4, gR / n, gG / n, gB / n, 255)
-        bbWriteTexel(foliageData, t4, fR / n, fG / n, fB / n, 255)
-        bbWriteTexel(waterData, t4, wR / n, wG / n, wB / n, 255)
+        bbWriteTexel(cubeGrass, t4, acc[0] / n, acc[1] / n, acc[2] / n, 255)
+        bbWriteTexel(cubeFoliage, t4, acc[3] / n, acc[4] / n, acc[5] / n, 255)
+        bbWriteTexel(legBlendGrass, t4, acc[6] / n, acc[7] / n, acc[8] / n, 255)
+        bbWriteTexel(legBlendFoliage, t4, acc[9] / n, acc[10] / n, acc[11] / n, 255)
+        bbWriteTexel(legBlendWater, t4, acc[12] / n, acc[13] / n, acc[14] / n, 255)
         // pure-карты (цвет СВОЕГО биома — эталон для опознания категории)
-        bbWriteTexel(pureGrassData, t4, own[0], own[1], own[2], 255)
-        bbWriteTexel(pureFoliageData, t4, own[3], own[4], own[5], 255)
-        bbWriteTexel(pureWaterData, t4, own[6], own[7], own[8], 255)
+        bbWriteTexel(legPureGrass, t4, own[6], own[7], own[8], 255)
+        bbWriteTexel(legPureFoliage, t4, own[9], own[10], own[11], 255)
+        bbWriteTexel(legPureWater, t4, own[12], own[13], own[14], 255)
       }
     }
-    bbState.texGrass.needsUpdate = true
-    bbState.texFoliage.needsUpdate = true
-    bbState.texWaterBlended.needsUpdate = true
-    bbState.texPureGrass.needsUpdate = true
-    bbState.texPureFoliage.needsUpdate = true
-    bbState.texPureWater.needsUpdate = true
+    bbState.texCubeGrass.needsUpdate = true
+    bbState.texCubeFoliage.needsUpdate = true
+    bbState.texLegBlendGrass.needsUpdate = true
+    bbState.texLegBlendFoliage.needsUpdate = true
+    bbState.texLegBlendWater.needsUpdate = true
+    bbState.texLegPureGrass.needsUpdate = true
+    bbState.texLegPureFoliage.needsUpdate = true
+    bbState.texLegPureWater.needsUpdate = true
     bbApplySettingsToMaterials()
-    // ДИАГНОСТИКА: одна строка на ребилд — по ней видно, какое звено
-    // сломано, если блендинг не видно. coverage считается от всех 65536
+    // ДИАГНОСТИКА: одна строка на ребилд. coverage считается от всех 65536
     // текселей: при viewDistance 4-5 чанков здоровое значение ~25-35%,
-    // 0% = биомы не читаются вообще.
+    // 0% = биомы не читаются вообще. missNames — имена, промахнувшиеся в
+    // палитре куб-пути (для них берём цвет plains — так же делает движок).
     const coverage = Math.round((knownTexels / (MAP_SIZE * MAP_SIZE)) * 100)
     const distinct = new Set()
     for (let i = 0; i < ids.length; i++) if (ids[i] >= 0) distinct.add(ids[i])
-    let sampleHex = '#??????'
-    try {
-      const sc = bbState.mapCenter.x - bbState.mapOrigin.x
-      const sr = bbState.mapCenter.z - bbState.mapOrigin.z
-      if (sc >= 0 && sc < MAP_SIZE && sr >= 0 && sr < MAP_SIZE) {
-        const s4 = (sr * MAP_SIZE + sc) * 4
-        sampleHex = '#' + [grassData[s4], grassData[s4 + 1], grassData[s4 + 2]].map(v => Number(v).toString(16).padStart(2, '0')).join('')
+    const sc = bbState.mapCenter.x - bbState.mapOrigin.x
+    const sr = bbState.mapCenter.z - bbState.mapOrigin.z
+    const inMap = sc >= 0 && sc < MAP_SIZE && sr >= 0 && sr < MAP_SIZE
+    const centerCube = inMap ? bbHexAt(cubeGrass, sr, sc) : 'offmap'
+    const centerWater = inMap ? bbHexAt(legBlendWater, sr, sc) : 'offmap'
+    const surfaceSrc = bbState.surfaceStats.height > 0
+      ? `height:${bbState.surfaceStats.height}`
+      : `fixed:${bbState.surfaceStats.fixed}`
+    // РАЗРЕШЁННЫЕ палитрой движка цвета травы для биомов на карте (до 8) —
+    // по ним сразу видно паритет: что движок реально показывает для каждого
+    // биома, тем мы и блендим
+    const resolved = []
+    const seenNames = new Set()
+    for (let i = 0; i < ids.length && resolved.length < 8; i++) {
+      if (ids[i] < 0) continue
+      const nm = bbBiomeName(ids[i])
+      if (nm && !seenNames.has(nm)) {
+        seenNames.add(nm)
+        const c = bbCubeColor('grass', nm)
+        resolved.push(`${nm}=#${[c[0], c[1], c[2]].map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('')}`)
       }
-    } catch (e) { /* ignore */ }
+    }
     bbLog(`maps built (center ${bbState.mapCenter.x},${bbState.mapCenter.z}, radius ${radius}, ${bbEnabled() ? 'on' : 'OFF'}, ` +
-      `coverage ${coverage}%, biomes ${distinct.size}, src world:${bbBiomeSrc.world}/col:${bbBiomeSrc.column}, grass@center ${sampleHex})`)
+      `coverage ${coverage}%, biomes ${distinct.size}, cube-miss ${bbState.missNames.size}${bbState.missNames.size <= 6 && bbState.missNames.size > 0 ? ': ' + [...bbState.missNames].join(',') : ''}, ` +
+      `src world:${bbBiomeSrc.world}/col:${bbBiomeSrc.column}, ${surfaceSrc}, caveSkipped ${bbState.surfaceStats.caveSkipped}, ` +
+      `cubeGrass@center ${centerCube}, water@center ${centerWater})`)
+    bbLog(`resolved: ${resolved.join(' ') || 'no biomes'}`)
+    bbState.rebuildLoggedCount++
   } catch (e) {
     bbWarn('rebuild failed', e)
   } finally {
@@ -939,14 +1156,14 @@ function bbStartMaterialPoll (wr) {
       if (bbState.matCube) done.push('cube')
       if (bbState.matLegacyOpaque) done.push('opaque')
       if (bbState.matLegacyBlend) done.push('blend')
-      if (bbState.matCube && bbState.matLegacyOpaque && bbState.matLegacyBlend) {
+      if (bbState.matLegacyOpaque && bbState.matLegacyBlend) {
         if (!bbState.activeLogged) {
           bbState.activeLogged = true
-          bbLog('active: cube shader patched, legacy materials: 2')
+          bbLog(`active: legacy materials: 2${bbState.matCube ? ', cube shader patched' : ', cube path absent (engine uses legacy path)'}`)
         }
         // Сторож: движок может пересоздать материалы (render distance,
         // reconnect) — тогда накладываем патч заново.
-        if (cmm.cubeShaderMaterial && cmm.cubeShaderMaterial !== bbState.matCube) {
+        if (bbState.matCube && cmm.cubeShaderMaterial && cmm.cubeShaderMaterial !== bbState.matCube) {
           bbState.matCube = null
           bbLog('cube material replaced by engine — re-patching')
           return
@@ -973,7 +1190,7 @@ function bbStartMaterialPoll (wr) {
 }
 
 // ============================================================================
-// ЧАСТЬ 7. ATTACH И ЭКСПОРТИРУЕМЫЕ ХУКИ
+// ЧАСТЬ 9. ATTACH И ЭКСПОРТИРУЕМЫЕ ХУКИ
 // ============================================================================
 
 function bbStartAttach (wr) {
@@ -988,6 +1205,8 @@ function bbStartAttach (wr) {
     bbState.matLegacyBlend = null
     bbState.attachDoneLogged = false
     bbState.activeLogged = false
+    bbState.cubeFailed = false
+    bbState.cubeSkipWarned = false
     bbLog('world renderer replaced — re-attaching')
   }
   bbState.attached = true
@@ -1001,18 +1220,18 @@ function bbStartAttach (wr) {
     bbState.world = null
   }
   bbLog('world renderer attached')
-  if (!bbLoadTintModel()) {
+  if (!bbLoadTintSources()) {
     // повторим пару раз — loadedData точно выставляется при подключении бота
     let tries = 0
     const retry = setInterval(() => {
       tries++
       if (bbState.deactivated) { clearInterval(retry); return }
-      if (bbLoadTintModel()) {
+      if (bbLoadTintSources()) {
         clearInterval(retry)
         bbBeginBlending(wr)
       } else if (tries >= 10) {
         clearInterval(retry)
-        bbWarn('loadedData.tints is not available — biome blending disabled (tints are required)')
+        bbWarn('loadedData (tints/biomes) is not available — biome blending disabled (tints are required)')
       }
     }, 500)
     return
@@ -1023,7 +1242,10 @@ function bbStartAttach (wr) {
 function bbBeginBlending (wr) {
   try {
     const tints = (typeof window !== 'undefined' ? window.loadedData?.tints : null) ?? globalThis.loadedData?.tints
-    bbState.catOf = bbBuildTintModelFull(tints)
+    const model = bbBuildTintModelFull(tints)
+    bbState.catOf = model.catOf
+    bbState.palette = { entries: model.entries, catToIndex: model.catToIndex }
+    bbState.cubeTintsReady = true
     bbCreateTextures()
     bbStartMaterialPoll(wr)
     bbStartMapLoop()
@@ -1068,7 +1290,7 @@ export function deactivate () {
 }
 
 // ============================================================================
-// ЧАСТЬ 8. ВНЕШНИЙ API, КНОПКА actionsMain, СТРАХОВОЧНЫЕ ЦИКЛЫ
+// ЧАСТЬ 10. ВНЕШНИЙ API, КНОПКА actionsMain, СТРАХОВОЧНЫЕ ЦИКЛЫ
 // ============================================================================
 
 // Живое применение настроек без перезагрузки.
@@ -1110,7 +1332,10 @@ function bbToggleBlend () {
 // Кнопка "Show blend status" — полное состояние в консоль
 function bbStatus () {
   try {
-    bbLog(`status: v${BB_VERSION} enabled=${bbEnabled()} radius=${bbRadius()} | attached=${bbState.attached} world=${!!bbState.world} cube=${!!bbState.matCube} legacyOpaque=${!!bbState.matLegacyOpaque} legacyBlend=${!!bbState.matLegacyBlend} | mapCenter=${bbState.mapCenter.x},${bbState.mapCenter.z} enableFlag=${bbEnableValue()}`)
+    bbLog(`status: ${BB_VERSION} enabled=${bbEnabled()} radius=${bbRadius()} | attached=${bbState.attached} world=${!!bbState.world} ` +
+      `cube=${!!bbState.matCube} (ready=${bbState.cubeTintsReady}) legacyOpaque=${!!bbState.matLegacyOpaque} legacyBlend=${!!bbState.matLegacyBlend} | ` +
+      `mapCenter=${bbState.mapCenter.x},${bbState.mapCenter.z} enableFlag=${bbEnableValue()} | ` +
+      `biomes=${bbBiomeNameById.length} paletteEntries=${bbState.palette?.entries.length ?? '-'} surface=${bbState.surfaceStats.source} rebuilds=${bbState.rebuildLoggedCount}`)
   } catch (e) {
     bbWarn('status failed', e)
   }
@@ -1151,8 +1376,8 @@ setInterval(() => {
       if (wr && wr.chunkMeshManager) {
         bbLog('world renderer attached (via polling fallback)')
         bbStartAttach(wr)
-      } else if (bbFallbackTicks === 30 && typeof window !== 'undefined' && window.appViewer?.backend) {
-        bbWarn('renderer backend did not expose worldRenderer on this thread; ' +
+      } else if (bbFallbackTicks === 120 && typeof window !== 'undefined' && window.appViewer?.backend) {
+        bbWarn('renderer backend did not expose worldRenderer on this thread for 2 minutes; ' +
           'if renderer settings use off-thread mode, switch to single-thread for biome blending')
       }
     }
@@ -1175,7 +1400,7 @@ try {
 } catch (e) { /* ignore */ }
 
 // ============================================================================
-// ЧАСТЬ 9. ХУКИ ДЛЯ АВТОТЕСТОВ (движком не используются)
+// ЧАСТЬ 11. ХУКИ ДЛЯ АВТОТЕСТОВ (движком не используются)
 // ============================================================================
 
 export function __bbTestHooks () {
@@ -1183,7 +1408,9 @@ export function __bbTestHooks () {
     state: bbState,
     version: BB_VERSION,
     mapSize: MAP_SIZE,
-    loadTintModel: bbLoadTintModel,
+    tints1162: BB_TINTS_1162,
+    caveBiomes: BB_CAVE_BIOMES,
+    loadTintSources: bbLoadTintSources,
     buildTintModelFull: bbBuildTintModelFull,
     createTextures: bbCreateTextures,
     patchCube: bbPatchCubeMaterial,
@@ -1191,7 +1418,11 @@ export function __bbTestHooks () {
     finishRebuild: bbFinishRebuild,
     rebuildNow: bbRebuildSync,
     columnBiome: bbColumnBiome,
+    probeYs: bbProbeYs,
     biomeColors: bbBiomeColors,
+    biomeName: bbBiomeName,
+    cubeColor: bbCubeColor,
+    legacyColor: bbLegacyColor,
     pollRenderOrigin: bbPollRenderOrigin,
     enableValue: bbEnableValue,
     biomeSrc: bbBiomeSrc,

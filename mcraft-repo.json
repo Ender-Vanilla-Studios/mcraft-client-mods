@@ -14,7 +14,7 @@
     },
     {
       "name": "evs.biome-blend",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "threeJsBackend": true,
       "description": "Biome Blend: smooth grass/foliage/water color transitions at biome borders (like vanilla Minecraft). v0.5.0: engine-style biome reading (world.getBiome), per-rebuild diagnostics in console (coverage/source/sample), material-replace watchdog, explicit warnings when disabled by settings, all mods-page buttons registered. Settings: Options -> Advanced -> Developer -> All Settings (mod-evs.biome-blend-enabled / mod-evs.biome-blend-radius 3/5/7).",
       "actionsMain": {
