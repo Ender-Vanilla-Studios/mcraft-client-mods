@@ -1,5 +1,5 @@
 /*
- * evs.biome-blend v0.4.0 — Biome Blend для mcraft (zardoy/minecraft-web-client)
+ * evs.biome-blend v0.5.0 — Biome Blend для mcraft (zardoy/minecraft-web-client)
  *
  * Плавно смешивает биомные цвета на границах биомов:
  *   - трава (grass_block, высокая трава, папоротники, сахарный тростник)
@@ -16,7 +16,26 @@
  *     mod-evs.biome-blend-radius   (0 = без смешивания, 3, 5, 7 = NxN)
  *   Изменения применяются сразу, без перезагрузки мира.
  *
- * ЧТО ИСПРАВЛЕНО В v0.4.0 (причина "рендер по пизде" в v0.3.0):
+ * ЧТО НОВОГО В v0.5.0 (диагностика "не работает" в v0.4.0):
+ *   1. Биомы читаются так же, как сам движок: world.getBiome(МИРОВЫЕ
+ *      координаты) — ровно этот вызов использует worldView.ts (updateBiome)
+ *      и DebugOverlay.tsx. Незагруженная колонка проверяется заранее через
+ *      getColumnAt: иначе getBiome вернул бы 0 (валидный id биома) и
+ *      заполнил бы карту мусорным биомом 0.
+ *   2. Каждый ребилд карты пишет строку диагностики: центр, радиус,
+ *      вкл/выкл, покрытие карты биомами (%), число разных биомов,
+ *      источник данных, образец цвета травы в центре карты. По этой строке
+ *      сразу видно, какое звено сломано, если блендинг не видно.
+ *   3. Сторожевой опрос материалов: движок может пересоздать материал
+ *      (render distance, reconnect) — патч накладывается заново.
+ *   4. Если блендинг выключен настройками (enabled=false или radius=0) —
+ *      явное предупреждение в консоль, а не молчаливое "ничего не меняется".
+ *      Внимание: в v0.4.0 radius=0 выключал блендинг молча.
+ *   5. Кнопки страницы модов: регистрируются ВСЕ ТРИ (toggleBlend /
+ *      cycleRadius / blendStatus) — в v0.4.0 toggleBlend и blendStatus
+ *      не были зарегистрированы и кнопки не работали.
+ *
+ * ИСТОРИЯ: что исправлено в v0.4.0 (причина "рендер по пизде" в v0.3.0):
  *   1. Множитель цвета в legacy-пути кодировался как ratio*127, а шейдер
  *      читал его как ratio*255 -> вся вода и растения темнели вдвое,
  *      вода под туманом превращалась в серую сталь. Убрано совсем.
@@ -43,7 +62,7 @@
 // ============================================================================
 
 const BB_MOD_ID = 'evs.biome-blend'
-const BB_VERSION = 'v0.4.0'
+const BB_VERSION = 'v0.5.0'
 const bbKey = n => `mod-${BB_MOD_ID}-${n}`
 
 const bbLog = (...args) => console.log('[biome-blend]', ...args)
@@ -140,7 +159,9 @@ const bbState = {
   chunkStableSince: 0,
   radiusApplied: null,
   lastCenter: { x: 0, z: 0 },
-  deactivated: false
+  deactivated: false,
+  activeLogged: false,
+  warnedOff: null
 }
 
 // Данные tints (из window.loadedData = MinecraftData(version), выставляется движком в connect.ts)
@@ -605,19 +626,48 @@ function bbGetCenter () {
   return bbState.lastCenter
 }
 
+// Источник биомов последнего ребилда (диагностика в логе)
+const bbBiomeSrc = { world: 0, column: 0 }
+
+// Высота семплирования биома: 80 — выше поверхности в большинстве биомов.
+// Рендерер сам читает биом через world.getBiome(pos) с МИРОВЫМИ координатами
+// (renderer worldView.ts updateBiome; DebugOverlay.tsx: bot.world.getBiome),
+// prismarine-world конвертирует их в локальные сам (worldsync.js).
+const BB_SAMPLE_Y = 80
+
 function bbColumnBiome (wx, wz) {
   const world = bbState.world
   if (!world) return -1
   try {
-    const col = world.getColumnAt ? world.getColumnAt({ x: wx, y: 80, z: wz }) : null
-    if (!col || typeof col.getBiome !== 'function') return -1
-    const lx = ((wx % 16) + 16) % 16
-    const lz = ((wz % 16) + 16) % 16
-    for (const y of [80, 4, 0]) {
+    const probe = { x: wx, y: BB_SAMPLE_Y, z: wz }
+    // Незагруженная колонка -> тексел остаётся ванильным (alpha 0).
+    // Проверяем ДО getBiome: у незагруженной колонки getBiome вернёт 0 —
+    // это валидный id биома, он испортил бы карту.
+    const col = typeof world.getColumnAt === 'function' ? world.getColumnAt(probe) : null
+    if (!col) return -1
+    // Способ 1 (движковый): world.getBiome с мировыми координатами
+    if (typeof world.getBiome === 'function') {
       try {
-        const id = col.getBiome({ x: lx, y, z: lz })
-        if (typeof id === 'number' && id >= 0) return id
-      } catch (e) { /* пробуем другую высоту */ }
+        const id = world.getBiome(probe)
+        if (typeof id === 'number' && id >= 0) {
+          bbBiomeSrc.world++
+          return id
+        }
+      } catch (e) { /* способ 2 ниже */ }
+    }
+    // Способ 2: column.getBiome — локальные x/z (0..15), абсолютный y
+    if (typeof col.getBiome === 'function') {
+      const lx = ((wx % 16) + 16) % 16
+      const lz = ((wz % 16) + 16) % 16
+      for (const y of [BB_SAMPLE_Y, 4, 0]) {
+        try {
+          const id = col.getBiome({ x: lx, y, z: lz })
+          if (typeof id === 'number' && id >= 0) {
+            bbBiomeSrc.column++
+            return id
+          }
+        } catch (e) { /* пробуем другую высоту */ }
+      }
     }
   } catch (e) { /* чанк не загружен */ }
   return -1
@@ -638,6 +688,8 @@ function bbRebuildSync () {
     bbState.sharedOriginUniform.x = x0
     bbState.sharedOriginUniform.y = z0
     bbState.biomeIds.fill(-1)
+    bbBiomeSrc.world = 0
+    bbBiomeSrc.column = 0
     const ids = bbState.biomeIds
     for (let row = 0; row < MAP_SIZE; row++) {
       const wz = z0 + row
@@ -666,6 +718,8 @@ function bbStartRebuild () {
   bbState.sharedOriginUniform.x = x0
   bbState.sharedOriginUniform.y = z0
   bbState.biomeIds.fill(-1)
+  bbBiomeSrc.world = 0
+  bbBiomeSrc.column = 0
 
   const ids = bbState.biomeIds
   let row = 0
@@ -710,6 +764,7 @@ function bbFinishRebuild (radius) {
     const pureWaterData = bbState.texPureWater.image.data
     const off = Math.floor(radius / 2)
 
+    let knownTexels = 0
     for (let row = 0; row < MAP_SIZE; row++) {
       for (let col = 0; col < MAP_SIZE; col++) {
         const t = row * MAP_SIZE + col
@@ -725,6 +780,7 @@ function bbFinishRebuild (radius) {
           bbWriteTexel(pureWaterData, t4, 0, 0, 0, 0)
           continue
         }
+        knownTexels++
         // среднее по NxN-окрестности (только известные биомы)
         let gR = 0; let gG = 0; let gB = 0
         let fR = 0; let fG = 0; let fB = 0
@@ -773,10 +829,24 @@ function bbFinishRebuild (radius) {
     bbState.texPureFoliage.needsUpdate = true
     bbState.texPureWater.needsUpdate = true
     bbApplySettingsToMaterials()
-    if (!bbState.rebuildLoggedOnce) {
-      bbLog(`blend maps built (center ${bbState.mapCenter.x},${bbState.mapCenter.z}, radius ${radius})`)
-      bbState.rebuildLoggedOnce = true
-    }
+    // ДИАГНОСТИКА: одна строка на ребилд — по ней видно, какое звено
+    // сломано, если блендинг не видно. coverage считается от всех 65536
+    // текселей: при viewDistance 4-5 чанков здоровое значение ~25-35%,
+    // 0% = биомы не читаются вообще.
+    const coverage = Math.round((knownTexels / (MAP_SIZE * MAP_SIZE)) * 100)
+    const distinct = new Set()
+    for (let i = 0; i < ids.length; i++) if (ids[i] >= 0) distinct.add(ids[i])
+    let sampleHex = '#??????'
+    try {
+      const sc = bbState.mapCenter.x - bbState.mapOrigin.x
+      const sr = bbState.mapCenter.z - bbState.mapOrigin.z
+      if (sc >= 0 && sc < MAP_SIZE && sr >= 0 && sr < MAP_SIZE) {
+        const s4 = (sr * MAP_SIZE + sc) * 4
+        sampleHex = '#' + [grassData[s4], grassData[s4 + 1], grassData[s4 + 2]].map(v => Number(v).toString(16).padStart(2, '0')).join('')
+      }
+    } catch (e) { /* ignore */ }
+    bbLog(`maps built (center ${bbState.mapCenter.x},${bbState.mapCenter.z}, radius ${radius}, ${bbEnabled() ? 'on' : 'OFF'}, ` +
+      `coverage ${coverage}%, biomes ${distinct.size}, src world:${bbBiomeSrc.world}/col:${bbBiomeSrc.column}, grass@center ${sampleHex})`)
   } catch (e) {
     bbWarn('rebuild failed', e)
   } finally {
@@ -813,6 +883,15 @@ function bbStartMapLoop () {
         bbLastSig = sig
         bbApplySettingsToMaterials()
         bbState.rebuildQueued = true
+      }
+      // блендинг выключен настройками — говорим явно (а не молча "ничего
+      // не меняется", что выглядит как поломка)
+      const offReason = !bbEnabled() ? 'enabled=false' : (bbRadius() === 0 ? 'radius=0 (0 = off)' : null)
+      if (offReason && bbState.warnedOff !== offReason) {
+        bbState.warnedOff = offReason
+        bbWarn(`blending is disabled by settings (${offReason}) — fix in Options -> Advanced -> Developer -> All Settings: ${bbKey('enabled')} / ${bbKey('radius')} (set 3/5/7)`)
+      } else if (!offReason) {
+        bbState.warnedOff = null
       }
       // сдвиг камеры
       const center = bbGetCenter()
@@ -861,9 +940,27 @@ function bbStartMaterialPoll (wr) {
       if (bbState.matLegacyOpaque) done.push('opaque')
       if (bbState.matLegacyBlend) done.push('blend')
       if (bbState.matCube && bbState.matLegacyOpaque && bbState.matLegacyBlend) {
-        clearInterval(bbState.pollTimer)
-        bbState.pollTimer = null
-        bbLog('active: cube shader patched, legacy materials: 2')
+        if (!bbState.activeLogged) {
+          bbState.activeLogged = true
+          bbLog('active: cube shader patched, legacy materials: 2')
+        }
+        // Сторож: движок может пересоздать материалы (render distance,
+        // reconnect) — тогда накладываем патч заново.
+        if (cmm.cubeShaderMaterial && cmm.cubeShaderMaterial !== bbState.matCube) {
+          bbState.matCube = null
+          bbLog('cube material replaced by engine — re-patching')
+          return
+        }
+        if (cmm.globalLegacyShaderMaterial && cmm.globalLegacyShaderMaterial !== bbState.matLegacyOpaque) {
+          bbState.matLegacyOpaque = null
+          bbLog('legacy opaque material replaced by engine — re-patching')
+          return
+        }
+        if (cmm.globalLegacyBlendShaderMaterial && cmm.globalLegacyBlendShaderMaterial !== bbState.matLegacyBlend) {
+          bbState.matLegacyBlend = null
+          bbLog('legacy blend material replaced by engine — re-patching')
+          return
+        }
         return
       }
       if (done.length > 0 && bbState.attachDoneLogged === false) {
@@ -890,6 +987,7 @@ function bbStartAttach (wr) {
     bbState.matLegacyOpaque = null
     bbState.matLegacyBlend = null
     bbState.attachDoneLogged = false
+    bbState.activeLogged = false
     bbLog('world renderer replaced — re-attaching')
   }
   bbState.attached = true
@@ -996,6 +1094,28 @@ function bbCycleRadius () {
   }
 }
 
+// Кнопка "Toggle Biome Blend" на странице модов
+function bbToggleBlend () {
+  try {
+    const next = !bbEnabled()
+    if (window.options) window.options[bbKey('enabled')] = next
+    bbLastSig = `${next}|${bbRadius()}`
+    bbApply()
+    bbLog(`blending ${next ? 'ENABLED' : 'disabled'}`)
+  } catch (e) {
+    bbWarn('toggleBlend failed', e)
+  }
+}
+
+// Кнопка "Show blend status" — полное состояние в консоль
+function bbStatus () {
+  try {
+    bbLog(`status: v${BB_VERSION} enabled=${bbEnabled()} radius=${bbRadius()} | attached=${bbState.attached} world=${!!bbState.world} cube=${!!bbState.matCube} legacyOpaque=${!!bbState.matLegacyOpaque} legacyBlend=${!!bbState.matLegacyBlend} | mapCenter=${bbState.mapCenter.x},${bbState.mapCenter.z} enableFlag=${bbEnableValue()}`)
+  } catch (e) {
+    bbWarn('status failed', e)
+  }
+}
+
 // Наблюдатель настроек: ключи меняются из редактора All Settings —
 // применяем сразу, без перезагрузки страницы.
 setInterval(() => {
@@ -1020,7 +1140,9 @@ setInterval(() => {
     if (!bbState.actionsRegistered) {
       const entry = typeof window !== 'undefined' ? window.loadedMods?.[BB_MOD_ID] : null
       if (entry) {
+        entry.toggleBlend = bbToggleBlend
         entry.cycleRadius = bbCycleRadius
+        entry.blendStatus = bbStatus
         bbState.actionsRegistered = true
       }
     }
@@ -1072,6 +1194,7 @@ export function __bbTestHooks () {
     biomeColors: bbBiomeColors,
     pollRenderOrigin: bbPollRenderOrigin,
     enableValue: bbEnableValue,
+    biomeSrc: bbBiomeSrc,
     GLSL: {
       cubeVertexDecl: BB_CUBE_VERTEX_DECL,
       cubeVertexCompute: BB_CUBE_VERTEX_COMPUTE,
